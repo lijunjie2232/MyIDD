@@ -1,0 +1,61 @@
+# ===== Rust / server =====
+server/target/
+**/*.rs.bk
+Cargo.lock.orig
+
+# ===== Python / client =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.uv-cache/
+uv.lock
+.cache/
+
+# ===== C++ / Visual Studio / driver =====
+driver/**/x64/
+driver/**/Debug/
+driver/**/Release/
+*.vcxproj.user
+*.suo
+*.user
+*.aps
+*.pdb
+*.obj
+*.exp
+*.lib
+*.idb
+*.ipch
+.vs/
+DriverPackages/
+*.cat
+*.cer
+*.sys.orig
+
+# ===== Node / misc tooling =====
+node_modules/
+
+# ===== Zensical docs =====
+site/
+
+# ===== Logs & runtime artifacts =====
+*.log
+logs/
+config.json.bak
+
+# ===== OS / editor =====
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+.screen*/
+
+# ===== Driver Project Artifacts =====
+driver/build/
+driver/packages/
