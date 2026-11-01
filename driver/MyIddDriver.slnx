@@ -1,0 +1,8 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="MyIddDriver.vcxproj" Id="b7c4b4c2-89b8-4e6b-9e2e-1234567890ab">
+    <Deploy />
+  </Project>
+</Solution>
