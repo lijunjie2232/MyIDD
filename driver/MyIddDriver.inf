@@ -1,0 +1,75 @@
+;
+; MyIddDriver.inf - Windows Indirect Display Driver (UMDF 2.x + IddCx 1.4)
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = MyIddDriver.cat
+DriverVer   = 11/30/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NT$ARCH$.10.0...17763
+
+[Standard.NT$ARCH$.10.0...17763]
+%DeviceName% = MyIddDriver_Install, Root\MyIddDisplay
+
+[MyIddDriver_Install.NT]
+CopyFiles = UMDriverCopy
+
+[MyIddDriver_Install.NT.hw]
+AddReg = MyIddDriver_HardwareDeviceSettings
+
+[MyIddDriver_HardwareDeviceSettings]
+HKR,, "UpperFilters",  %REG_MULTI_SZ%, "IndirectKmd"
+HKR, "WUDF", "DeviceGroupId", %REG_SZ%, "MyIddDisplayGroup"
+
+[MyIddDriver_Install.NT.Services]
+AddService = WUDFRd, 0x000001fa, WUDFRD_ServiceInstall
+
+[MyIddDriver_Install.NT.CoInstallers]
+AddReg = CoInstallers_AddReg
+
+[MyIddDriver_Install.NT.Wdf]
+UmdfService              = MyIddDriver, MyIddDriver_Install_Wdf
+UmdfServiceOrder         = MyIddDriver
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfHostProcessSharing   = ProcessSharingDisabled
+
+[MyIddDriver_Install_Wdf]
+UmdfLibraryVersion       = $UMDFVERSION$
+ServiceBinary            = %12%\UMDF\MyIddDriver.dll
+UmdfExtensions           = IddCx0102
+
+[WUDFRD_ServiceInstall]
+DisplayName   = %WudfRdDisplayName%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+[CoInstallers_AddReg]
+HKR,,CoInstallers32,0x00010000,"WUDFCoinstaller.dll"
+
+[DestinationDirs]
+UMDriverCopy = 12,UMDF
+
+[UMDriverCopy]
+MyIddDriver.dll
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+MyIddDriver.dll = 1
+
+[Strings]
+ManufacturerName  = "MyIDD"
+DeviceName        = "MyIDD Virtual Display Adapter"
+DiskName          = "MyIDD Installation Disk"
+WudfRdDisplayName = "Windows Driver Foundation - User-mode Driver Framework Reflector"
+REG_MULTI_SZ      = 0x00010000
+REG_SZ            = 0x00000000
