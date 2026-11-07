@@ -487,3 +487,157 @@ std::string IndirectDeviceContext::HandleCommand(const std::string& raw) {
 
 } // namespace MyIdd
 
+// ============================================================================
+// WDF / IddCx Entry Points & Callbacks
+// ============================================================================
+
+extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
+    WDF_DRIVER_CONFIG config;
+    WDF_DRIVER_CONFIG_INIT(&config, MyIddDeviceAdd);
+
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+
+    return WdfDriverCreate(DriverObject, RegistryPath, &attributes, &config, WDF_NO_HANDLE);
+}
+
+extern "C" NTSTATUS MyIddDeviceAdd(WDFDRIVER /*Driver*/, PWDFDEVICE_INIT DeviceInit) {
+    WDF_PNPPOWER_EVENT_CALLBACKS pnpCallbacks;
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
+    pnpCallbacks.EvtDeviceD0Entry = MyIddDeviceD0Entry;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCallbacks);
+
+    IDD_CX_CLIENT_CONFIG iddConfig;
+    IDD_CX_CLIENT_CONFIG_INIT(&iddConfig);
+    iddConfig.EvtIddCxAdapterInitFinished = MyIddAdapterInitFinished;
+    iddConfig.EvtIddCxAdapterCommitModes = MyIddAdapterCommitModes;
+    iddConfig.EvtIddCxParseMonitorDescription = MyIddParseMonitorDescription;
+    iddConfig.EvtIddCxMonitorGetDefaultDescriptionModes = MyIddMonitorGetDefaultModes;
+    iddConfig.EvtIddCxMonitorQueryTargetModes = MyIddMonitorQueryModes;
+    iddConfig.EvtIddCxMonitorAssignSwapChain = MyIddMonitorAssignSwapChain;
+    iddConfig.EvtIddCxMonitorUnassignSwapChain = MyIddMonitorUnassignSwapChain;
+
+    NTSTATUS status = IddCxDeviceInitConfig(DeviceInit, &iddConfig);
+    if (!NT_SUCCESS(status)) return status;
+
+    WDF_OBJECT_ATTRIBUTES attr;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, IndirectDeviceContextWrapper);
+    attr.EvtCleanupCallback = [](WDFOBJECT object) {
+        auto* wrapper = WdfObjectGet_IndirectDeviceContextWrapper(object);
+        if (wrapper) wrapper->Cleanup();
+    };
+
+    WDFDEVICE device = nullptr;
+    status = WdfDeviceCreate(&DeviceInit, &attr, &device);
+    if (!NT_SUCCESS(status)) return status;
+
+    status = IddCxDeviceInitialize(device);
+    if (!NT_SUCCESS(status)) return status;
+
+    auto* wrapper = WdfObjectGet_IndirectDeviceContextWrapper(device);
+    wrapper->Context = new MyIdd::IndirectDeviceContext(device);
+    return STATUS_SUCCESS;
+}
+
+extern "C" NTSTATUS MyIddDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE /*PreviousState*/) {
+    auto* wrapper = WdfObjectGet_IndirectDeviceContextWrapper(Device);
+    if (wrapper && wrapper->Context) {
+        wrapper->Context->InitAdapter();
+    }
+    return STATUS_SUCCESS;
+}
+
+extern "C" NTSTATUS MyIddAdapterInitFinished(IDDCX_ADAPTER AdapterObject, const IDARG_IN_ADAPTER_INIT_FINISHED* pInArgs) {
+    if (NT_SUCCESS(pInArgs->AdapterInitStatus)) {
+        auto* wrapper = WdfObjectGet_IndirectDeviceContextWrapper(AdapterObject);
+        if (wrapper && wrapper->Context) {
+            wrapper->Context->FinishInit();
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+extern "C" NTSTATUS MyIddAdapterCommitModes(IDDCX_ADAPTER /*AdapterObject*/, const IDARG_IN_COMMITMODES* /*pInArgs*/) {
+    return STATUS_SUCCESS;
+}
+
+extern "C" NTSTATUS MyIddParseMonitorDescription(
+    const IDARG_IN_PARSEMONITORDESCRIPTION* pInArgs,
+    IDARG_OUT_PARSEMONITORDESCRIPTION* pOutArgs) {
+    const UINT count = static_cast<UINT>(std::size(MyIdd::kSupportedModes));
+    pOutArgs->MonitorModeBufferOutputCount = count;
+    if (pInArgs->MonitorModeBufferInputCount < count) {
+        return (pInArgs->MonitorModeBufferInputCount > 0) ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+    }
+
+    for (UINT i = 0; i < count; ++i) {
+        const auto& m = MyIdd::kSupportedModes[i];
+        pInArgs->pMonitorModes[i] = MyIdd::CreateMonitorMode(
+            m.width, m.height, m.refresh_hz, IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR);
+    }
+    pOutArgs->PreferredMonitorModeIdx = 4; // 1920x1080@60 default
+    return STATUS_SUCCESS;
+}
+
+extern "C" NTSTATUS MyIddMonitorGetDefaultModes(
+    IDDCX_MONITOR MonitorObject,
+    const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* pInArgs,
+    IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* pOutArgs) {
+    auto* wrapper = WdfObjectGet_IndirectMonitorContextWrapper(MonitorObject);
+    MyIdd::DisplayMode pref = (wrapper && wrapper->Context)
+        ? wrapper->Context->GetDeviceContext()->GetPreferredMode()
+        : MyIdd::DisplayMode{ MyIdd::kDefaultWidth, MyIdd::kDefaultHeight, MyIdd::kDefaultRefreshHz };
+
+    const UINT count = static_cast<UINT>(std::size(MyIdd::kSupportedModes));
+    pOutArgs->DefaultMonitorModeBufferOutputCount = count;
+    if (pInArgs->DefaultMonitorModeBufferInputCount < count) {
+        return (pInArgs->DefaultMonitorModeBufferInputCount > 0) ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+    }
+
+    UINT prefIdx = 0;
+    for (UINT i = 0; i < count; ++i) {
+        const auto& m = MyIdd::kSupportedModes[i];
+        pInArgs->pDefaultMonitorModes[i] = MyIdd::CreateMonitorMode(
+            m.width, m.height, m.refresh_hz, IDDCX_MONITOR_MODE_ORIGIN_DRIVER);
+        if (m.width == pref.width && m.height == pref.height && m.refresh_hz == pref.refresh_hz) {
+            prefIdx = i;
+        }
+    }
+    pOutArgs->PreferredMonitorModeIdx = prefIdx;
+    return STATUS_SUCCESS;
+}
+
+extern "C" NTSTATUS MyIddMonitorQueryModes(
+    IDDCX_MONITOR /*MonitorObject*/,
+    const IDARG_IN_QUERYTARGETMODES* pInArgs,
+    IDARG_OUT_QUERYTARGETMODES* pOutArgs) {
+    const UINT count = static_cast<UINT>(std::size(MyIdd::kSupportedModes));
+    pOutArgs->TargetModeBufferOutputCount = count;
+    if (pInArgs->TargetModeBufferInputCount < count) {
+        return (pInArgs->TargetModeBufferInputCount > 0) ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+    }
+    for (UINT i = 0; i < count; ++i) {
+        const auto& m = MyIdd::kSupportedModes[i];
+        pInArgs->pTargetModes[i] = MyIdd::CreateTargetMode(m.width, m.height, m.refresh_hz);
+    }
+    return STATUS_SUCCESS;
+}
+
+extern "C" NTSTATUS MyIddMonitorAssignSwapChain(
+    IDDCX_MONITOR MonitorObject,
+    const IDARG_IN_SETSWAPCHAIN* pInArgs) {
+    auto* wrapper = WdfObjectGet_IndirectMonitorContextWrapper(MonitorObject);
+    if (wrapper && wrapper->Context) {
+        wrapper->Context->AssignSwapChain(
+            pInArgs->hSwapChain, pInArgs->RenderAdapterLuid, pInArgs->hNextSurfaceAvailable);
+    }
+    return STATUS_SUCCESS;
+}
+
+extern "C" NTSTATUS MyIddMonitorUnassignSwapChain(IDDCX_MONITOR MonitorObject) {
+    auto* wrapper = WdfObjectGet_IndirectMonitorContextWrapper(MonitorObject);
+    if (wrapper && wrapper->Context) {
+        wrapper->Context->UnassignSwapChain();
+    }
+    return STATUS_SUCCESS;
+}
