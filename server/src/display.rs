@@ -508,3 +508,82 @@ fn commit_display_changes() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_monitors() -> Vec<MonitorInfo> {
+        vec![
+            MonitorInfo {
+                device_name: r"\\.\DISPLAY1".into(),
+                adapter_name: "NVIDIA RTX".into(),
+                is_primary: true,
+                is_virtual: false,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+            },
+            MonitorInfo {
+                device_name: r"\\.\DISPLAY2".into(),
+                adapter_name: "MyIDD Virtual Display Adapter".into(),
+                is_primary: false,
+                is_virtual: true,
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+            },
+        ]
+    }
+
+    #[test]
+    fn target_monitor_resolution() {
+        let mons = sample_monitors();
+        let mut cfg = ServerConfig::default();
+
+        // "auto" prefers virtual monitor when present
+        cfg.display.target_monitor = "auto".into();
+        assert_eq!(
+            resolve_target_monitor(&mons, &cfg).unwrap().device_name,
+            r"\\.\DISPLAY2"
+        );
+
+        // explicit device name selects physical monitor
+        cfg.display.target_monitor = r"\\.\DISPLAY1".into();
+        assert_eq!(
+            resolve_target_monitor(&mons, &cfg).unwrap().device_name,
+            r"\\.\DISPLAY1"
+        );
+
+        // when no virtual monitor exists, "auto" falls back to primary
+        let phys_only = vec![mons[0].clone()];
+        cfg.display.target_monitor = "auto".into();
+        assert_eq!(
+            resolve_target_monitor(&phys_only, &cfg)
+                .unwrap()
+                .device_name,
+            r"\\.\DISPLAY1"
+        );
+        assert!(resolve_target_monitor(&[], &cfg).is_none());
+    }
+
+    #[test]
+    fn auto_when_headless_plug_policy() {
+        let mut cfg = ServerConfig::default();
+        assert_eq!(cfg.display.virtual_display_mode, "auto_when_headless");
+        // Headless (0 physical) -> must plug IDD monitor
+        assert!(should_plug_virtual(&cfg, 0, false));
+        assert!(should_plug_virtual(&cfg, 0, true));
+        // Any physical monitor connected -> must NOT keep IDD monitor plugged
+        assert!(!should_plug_virtual(&cfg, 1, false));
+        assert!(!should_plug_virtual(&cfg, 1, true));
+        assert!(!should_plug_virtual(&cfg, 2, true));
+
+        // Full IDD control overrides physical monitor presence
+        cfg.display.full_idd_control = true;
+        assert!(should_plug_virtual(&cfg, 1, false));
+    }
+}
