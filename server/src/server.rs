@@ -657,3 +657,27 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
     println!("[client {}] Disconnected.", peer);
 }
 
+fn send_config_state(
+    writer: &Arc<Mutex<TcpStream>>,
+    state: &Arc<SharedState>,
+    ok: bool,
+    error: Option<String>,
+) {
+    let msg = ConfigStateMsg {
+        ok,
+        error,
+        config: state.config.read().unwrap().clone(),
+        status: state.snapshot_status(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&msg) {
+        let mut w = writer.lock().unwrap();
+        let _ = protocol::write_frame(&mut *w, MSG_CONFIG_STATE, &bytes);
+    }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
