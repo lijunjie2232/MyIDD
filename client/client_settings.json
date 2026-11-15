@@ -1,0 +1,15 @@
+{
+  "host": "192.168.3.3",
+  "port": 19800,
+  "pin": "",
+  "recent_hosts": [
+    {
+      "host_name": "DESKTOP-01IHIB0",
+      "ip": "192.168.3.3",
+      "port": 19800
+    }
+  ],
+  "window_width": 1280,
+  "window_height": 780,
+  "maximized": true
+}
