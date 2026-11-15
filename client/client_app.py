@@ -491,3 +491,310 @@ def save_client_settings(settings: Dict[str, Any], path: Path = CLIENT_SETTINGS_
         pass
 
 
+class MainWindow(QMainWindow):
+    def __init__(self, settings_path: Path = CLIENT_SETTINGS_PATH) -> None:
+        super().__init__()
+        self.setWindowTitle("MyIDD Client — LAN Remote Display & Control")
+        self._settings_path = settings_path
+        self._settings = load_client_settings(self._settings_path)
+        self._loading_settings = True
+
+        self.resize(
+            int(self._settings.get("window_width", 1280)),
+            int(self._settings.get("window_height", 780)),
+        )
+        if self._settings.get("maximized"):
+            self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+
+        self.session = ClientSession()
+        self.server_config: Dict[str, Any] = {}
+        self.server_status: Dict[str, Any] = {}
+        self.config_dialog: Optional[HostConfigDialog] = None
+
+        self._fps_count = 0
+        self._fps_bytes = 0
+        self._fps_last_ts = time.monotonic()
+        self._last_rtt_ms = 0.0
+        self._last_res = ""
+
+        self._build_ui()
+        self._apply_saved_settings()
+        self._loading_settings = False
+        self._wire_signals()
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        # Top connection & control bar
+        bar = QWidget()
+        bar.setStyleSheet("background: #161b22; color: #e6edf3; padding: 6px;")
+        bar_layout = QHBoxLayout(bar)
+        bar_layout.setContentsMargins(8, 6, 8, 6)
+
+        self.lan_combo = QComboBox()
+        self.lan_combo.setMinimumWidth(190)
+        self.lan_combo.addItem("Discovered LAN Hosts...", None)
+        self.lan_combo.currentIndexChanged.connect(self._on_lan_host_selected)
+
+        self.scan_btn = QPushButton("Scan LAN")
+        self.scan_btn.clicked.connect(self._scan_lan)
+
+        self.host_edit = QLineEdit("127.0.0.1")
+        self.host_edit.setPlaceholderText("Host IP")
+        self.host_edit.setFixedWidth(135)
+
+        self.port_spin = QSpinBox()
+        self.port_spin.setRange(1, 65535)
+        self.port_spin.setValue(DEFAULT_PORT)
+        self.port_spin.setFixedWidth(72)
+
+        self.pin_edit = QLineEdit()
+        self.pin_edit.setPlaceholderText("PIN (optional)")
+        self.pin_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pin_edit.setFixedWidth(100)
+
+        self.connect_btn = QPushButton("Connect")
+        self.connect_btn.setStyleSheet(
+            "background: #238636; color: white; font-weight: bold; padding: 4px 12px;"
+        )
+        self.connect_btn.clicked.connect(self._toggle_connect)
+
+        self.config_btn = QPushButton("Host Config")
+        self.config_btn.setEnabled(False)
+        self.config_btn.clicked.connect(self._open_config_dialog)
+
+        self.cad_btn = QPushButton("Ctrl+Alt+Del")
+        self.cad_btn.setEnabled(False)
+        self.cad_btn.setToolTip("Send Windows Secure Attention Sequence (Ctrl+Alt+Del) to unlock login screen")
+        self.cad_btn.clicked.connect(lambda: self.session.send_driver_action("send_cad"))
+
+        self.fullscreen_btn = QPushButton("Fullscreen (F11)")
+        self.fullscreen_btn.clicked.connect(
+            lambda: self.showNormal() if self.isFullScreen() else self.showFullScreen()
+        )
+
+        # Keep toolbar buttons from stealing keyboard focus away from the remote screen
+        for btn in (
+            self.lan_combo,
+            self.scan_btn,
+            self.connect_btn,
+            self.config_btn,
+            self.cad_btn,
+            self.fullscreen_btn,
+        ):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        self.stats_label = QLabel("Idle")
+        self.stats_label.setStyleSheet("color: #8b949e; padding-left: 8px;")
+
+        for w in (
+            self.lan_combo,
+            self.scan_btn,
+            QLabel("Host:"),
+            self.host_edit,
+            QLabel("Port:"),
+            self.port_spin,
+            self.pin_edit,
+            self.connect_btn,
+            self.config_btn,
+            self.cad_btn,
+            self.fullscreen_btn,
+        ):
+            bar_layout.addWidget(w)
+        bar_layout.addStretch()
+        bar_layout.addWidget(self.stats_label)
+
+        layout.addWidget(bar)
+
+        self.screen = RemoteScreenWidget(self.session)
+        layout.addWidget(self.screen, stretch=1)
+
+        self.setCentralWidget(central)
+        self.setStatusBar(QStatusBar())
+        self.statusBar().showMessage("Ready. Click 'Scan LAN' or enter Host IP to connect.")
+
+    def _apply_saved_settings(self) -> None:
+        self.host_edit.setText(str(self._settings.get("host", "127.0.0.1")))
+        self.port_spin.setValue(int(self._settings.get("port", DEFAULT_PORT)))
+        self.pin_edit.setText(str(self._settings.get("pin", "")))
+        recent: List[Dict[str, Any]] = self._settings.get("recent_hosts", [])
+        if recent:
+            self.lan_combo.blockSignals(True)
+            self.lan_combo.clear()
+            self.lan_combo.addItem("Recent / LAN Hosts...", None)
+            for h in recent:
+                ip = h.get("ip", "")
+                port = h.get("port", DEFAULT_PORT)
+                name = h.get("host_name") or ip
+                self.lan_combo.addItem(f"{name} ({ip}:{port})", h)
+            self.lan_combo.blockSignals(False)
+
+    def _save_current_settings(self) -> None:
+        if self._loading_settings:
+            return
+        self._settings["host"] = self.host_edit.text().strip()
+        self._settings["port"] = int(self.port_spin.value())
+        self._settings["pin"] = self.pin_edit.text()
+        if not self.isFullScreen():
+            self._settings["maximized"] = self.isMaximized()
+            if not self.isMaximized():
+                self._settings["window_width"] = self.width()
+                self._settings["window_height"] = self.height()
+        save_client_settings(self._settings, self._settings_path)
+
+    def _record_recent_host(self, host_name: str, ip: str, port: int) -> None:
+        recent: List[Dict[str, Any]] = [
+            h
+            for h in self._settings.get("recent_hosts", [])
+            if not (h.get("ip") == ip and int(h.get("port", DEFAULT_PORT)) == port)
+        ]
+        recent.insert(0, {"host_name": host_name, "ip": ip, "port": port})
+        self._settings["recent_hosts"] = recent[:10]
+        self._save_current_settings()
+
+    def _wire_signals(self) -> None:
+        self.host_edit.textChanged.connect(lambda _: self._save_current_settings())
+        self.port_spin.valueChanged.connect(lambda _: self._save_current_settings())
+        self.pin_edit.textChanged.connect(lambda _: self._save_current_settings())
+        self.session.connected.connect(self._on_connected)
+        self.session.disconnected.connect(self._on_disconnected)
+        self.session.frame_received.connect(self._on_frame)
+        self.session.config_updated.connect(self._on_config_updated)
+        self.session.latency_updated.connect(self._on_latency)
+
+    def _scan_lan(self) -> None:
+        self.statusBar().showMessage("Scanning LAN for MyIDD hosts...")
+        QApplication.processEvents()
+        hosts = discover_lan_hosts()
+        self.lan_combo.blockSignals(True)
+        self.lan_combo.clear()
+        if not hosts:
+            self.lan_combo.addItem("No LAN hosts found", None)
+            self.statusBar().showMessage("No LAN hosts found. You can still enter an IP manually.")
+        else:
+            self.lan_combo.addItem(f"Found {len(hosts)} host(s)...", None)
+            for h in hosts:
+                label = f"{h.get('host_name', 'Host')} ({h['ip']}:{h.get('port', DEFAULT_PORT)})"
+                self.lan_combo.addItem(label, h)
+            self.statusBar().showMessage(f"Found {len(hosts)} MyIDD host(s) on LAN.")
+        self.lan_combo.blockSignals(False)
+
+    def _on_lan_host_selected(self, idx: int) -> None:
+        info = self.lan_combo.itemData(idx)
+        if isinstance(info, dict):
+            self.host_edit.setText(str(info.get("ip", "127.0.0.1")))
+            self.port_spin.setValue(int(info.get("port", DEFAULT_PORT)))
+
+    def _toggle_connect(self) -> None:
+        if self.session.is_connected:
+            self.session.disconnect_from_host()
+            return
+        host = self.host_edit.text().strip()
+        if not host:
+            QMessageBox.warning(self, "Missing Host", "Please enter a host IP address.")
+            return
+        port = self.port_spin.value()
+        pin = self.pin_edit.text()
+        self.connect_btn.setEnabled(False)
+        self.statusBar().showMessage(f"Connecting to {host}:{port}...")
+        self.session.connect_to_host(host, port, pin)
+
+    def _on_connected(self, cfg: Dict[str, Any], status: Dict[str, Any]) -> None:
+        self.server_config = cfg
+        self.server_status = status
+        host_name = str(cfg.get("host_name") or self.host_edit.text().strip())
+        self._record_recent_host(host_name, self.host_edit.text().strip(), self.port_spin.value())
+        self.connect_btn.setEnabled(True)
+        self.connect_btn.setText("Disconnect")
+        self.connect_btn.setStyleSheet(
+            "background: #da3633; color: white; font-weight: bold; padding: 4px 12px;"
+        )
+        self.config_btn.setEnabled(True)
+        self.cad_btn.setEnabled(True)
+        self.screen.setFocus()
+        self.statusBar().showMessage(
+            f"Connected to {cfg.get('host_name', self.host_edit.text())}."
+        )
+
+    def _on_disconnected(self, reason: str) -> None:
+        self.connect_btn.setEnabled(True)
+        self.connect_btn.setText("Connect")
+        self.connect_btn.setStyleSheet(
+            "background: #238636; color: white; font-weight: bold; padding: 4px 12px;"
+        )
+        self.config_btn.setEnabled(False)
+        self.cad_btn.setEnabled(False)
+        self.screen.clear_frame()
+        self.stats_label.setText("Idle")
+        self.statusBar().showMessage(f"Disconnected: {reason}")
+        if self.config_dialog is not None:
+            self.config_dialog.close()
+            self.config_dialog = None
+
+    def _on_frame(self, width: int, height: int, jpeg_bytes: bytes) -> None:
+        self.screen.update_frame(jpeg_bytes)
+        self._fps_count += 1
+        self._fps_bytes += len(jpeg_bytes)
+        self._last_res = f"{width}x{height}"
+        now = time.monotonic()
+        dt = now - self._fps_last_ts
+        if dt >= 1.0:
+            fps = self._fps_count / dt
+            kbps = (self._fps_bytes / 1024.0) / dt
+            self.stats_label.setText(
+                f"{self._last_res} | {fps:.1f} FPS | {self._last_rtt_ms:.1f} ms | {kbps:.0f} KB/s"
+            )
+            self._fps_count = 0
+            self._fps_bytes = 0
+            self._fps_last_ts = now
+
+    def _on_latency(self, rtt_ms: float) -> None:
+        self._last_rtt_ms = rtt_ms
+
+    def _on_config_updated(
+        self, cfg: Dict[str, Any], status: Dict[str, Any], err: str
+    ) -> None:
+        self.server_config = cfg
+        self.server_status = status
+        if self.config_dialog is not None:
+            self.config_dialog.refresh_from_server(cfg, status, err or None)
+        if err:
+            self.statusBar().showMessage(f"Host config note: {err}")
+        else:
+            self.statusBar().showMessage("Host configuration updated.")
+
+    def _open_config_dialog(self) -> None:
+        if not self.session.is_connected:
+            return
+        if self.config_dialog is None:
+            self.config_dialog = HostConfigDialog(
+                self.server_config,
+                self.server_status,
+                on_apply=self.session.update_config,
+                on_driver_action=self.session.send_driver_action,
+                parent=self,
+            )
+        self.session.request_config()
+        self.config_dialog.show()
+        self.config_dialog.raise_()
+        self.config_dialog.activateWindow()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._save_current_settings()
+        self.session.disconnect_from_host()
+        super().closeEvent(event)
+
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
