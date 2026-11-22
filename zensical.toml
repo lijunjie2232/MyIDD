@@ -1,0 +1,39 @@
+[project]
+site_name = "MyIDD Docs"
+site_description = "LAN Indirect Display Driver, Host Service & Remote Control Client"
+site_url = "https://example.github.io/my_idd"
+copyright = "&copy; 2026 MyIDD Project"
+
+nav = [
+    { "ホーム" = "ja/index.md" },
+    { "ホストサーバー" = "ja/server.md" },
+    { "クライアント" = "ja/client.md" },
+    { "ディスプレイドライバー" = "ja/driver.md" },
+    { "CI / リリース" = "ja/ci.md" },
+]
+
+[project.theme]
+language = "ja"
+direction = "ltr"
+features = [
+    "navigation.instant",
+    "navigation.tabs",
+    "navigation.top",
+    "navigation.path",
+    "content.code.copy",
+]
+
+[project.extra]
+alternate = [
+    { name = "日本語", link = "/ja/", lang = "ja" },
+    { name = "English", link = "/en/", lang = "en" },
+    { name = "繁體中文", link = "/zh-TW/", lang = "zh-TW" },
+]
+
+[project.markdown_extensions]
+admonition = {}
+pymdownx.details = {}
+pymdownx.superfences = {}
+pymdownx.tabbed.alternate_style = true
+attr_list = {}
+md_in_html = {}
