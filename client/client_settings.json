@@ -11,5 +11,13 @@
   ],
   "window_width": 1280,
   "window_height": 780,
-  "maximized": true
+  "maximized": true,
+  "decoder_backend": "auto",
+  "fit_mode": "keep_aspect",
+  "smooth_scaling": true,
+  "mouse_rate_hz": 120,
+  "ping_interval_sec": 2,
+  "discovery_port": 19801,
+  "auto_reconnect": true,
+  "show_stats": true
 }
