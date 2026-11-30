@@ -1,6 +1,8 @@
 mod capture;
 mod config;
 mod display;
+mod dxgi_capture;
+mod encoder;
 mod idd_control;
 mod input;
 mod protocol;
