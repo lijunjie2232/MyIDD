@@ -15,6 +15,7 @@ nav = [
 [project.theme]
 language = "ja"
 direction = "ltr"
+custom_dir = "overrides"
 features = [
     "navigation.instant",
     "navigation.tabs",

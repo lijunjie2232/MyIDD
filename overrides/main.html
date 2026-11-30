@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+
+{% block htmltitle %}
+  {#- Localized site title suffix per language directory -#}
+  {% set u = page.url | d('') %}
+  {% if u[:5] == 'zh-TW' %}
+    {% set t = 'MyIDD 文件' %}
+  {% elif u[:3] == 'en/' %}
+    {% set t = 'MyIDD Docs' %}
+  {% else %}
+    {% set t = 'MyIDD ドキュメント' %}
+  {% endif %}
+  {% if page.meta and page.meta.title %}
+    <title>{{ page.meta.title }} - {{ t }}</title>
+  {% elif page.title and not page.is_homepage %}
+    <title>{{ page.title | striptags }} - {{ t }}</title>
+  {% else %}
+    <title>{{ t }}</title>
+  {% endif %}
+{% endblock %}

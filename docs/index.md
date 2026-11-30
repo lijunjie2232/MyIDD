@@ -1,6 +1,5 @@
-# MyIDD Documentation
+# MyIDD
 
-Redirecting to the Japanese documentation…
+[日本語](ja/) · [English](en/) · [繁體中文](zh-TW/)
 
 <meta http-equiv="refresh" content="0; url=ja/">
-<p><a href="ja/">日本語</a> · <a href="en/">English</a> · <a href="zh-TW/">繁體中文</a></p>
