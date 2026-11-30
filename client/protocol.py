@@ -19,6 +19,12 @@ MSG_UPDATE_CONFIG = 0x08
 MSG_DRIVER_ACTION = 0x09
 MSG_PING = 0x0A
 MSG_PONG = 0x0B
+MSG_VIDEO_FRAME_V2 = 0x0C
+MSG_FRAME_ACK = 0x0D
+
+CODEC_JPEG = 0
+CODEC_H264 = 1
+CODEC_H265 = 2
 
 MOUSE_MOVE = 0
 MOUSE_DOWN = 1
@@ -41,6 +47,7 @@ _HEADER_STRUCT = struct.Struct(">BI")
 _MOUSE_STRUCT = struct.Struct(">BBffi")
 _KEY_STRUCT = struct.Struct(">BHHB")
 _VIDEO_HDR_STRUCT = struct.Struct(">HHQ")
+_VIDEO_V2_HDR_STRUCT = struct.Struct(">BBHHQ")
 _PING_STRUCT = struct.Struct(">Q")
 
 
@@ -90,6 +97,11 @@ def pack_ping(ts_ms: int) -> bytes:
 def unpack_video_frame(payload: bytes) -> Tuple[int, int, int, bytes]:
     width, height, ts_ms = _VIDEO_HDR_STRUCT.unpack_from(payload, 0)
     return width, height, ts_ms, payload[_VIDEO_HDR_STRUCT.size :]
+
+
+def unpack_video_frame_v2(payload: bytes) -> Tuple[int, int, int, int, int, bytes]:
+    codec_id, flags, width, height, ts_ms = _VIDEO_V2_HDR_STRUCT.unpack_from(payload, 0)
+    return codec_id, flags, width, height, ts_ms, payload[_VIDEO_V2_HDR_STRUCT.size :]
 
 
 def unpack_pong(payload: bytes) -> int:
