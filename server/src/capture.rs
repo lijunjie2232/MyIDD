@@ -151,6 +151,72 @@ impl ScreenCapturer {
         }
     }
 
+    /// Captures the target monitor directly into the internal top-down BGRA32 buffer
+    /// and returns `(width, height, bgra_slice)`. Avoids RGB/JPEG conversion overhead when
+    /// feeding a hardware H.264/H.265 encoder.
+    pub fn capture_bgra(
+        &mut self,
+        monitor: &MonitorInfo,
+        capture_cursor: bool,
+    ) -> Result<(u32, u32, &[u8]), String> {
+        if attach_to_input_desktop() {
+            self.cleanup();
+        }
+
+        let src_w = monitor.width.max(1);
+        let src_h = monitor.height.max(1);
+
+        unsafe {
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err("GetDC(0) failed".into());
+            }
+
+            let ensure_res = self.ensure_surface(screen_dc, src_w, src_h);
+            if let Err(e) = ensure_res {
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return Err(e);
+            }
+
+            let mut ok = BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                src_w as i32,
+                src_h as i32,
+                screen_dc,
+                monitor.x,
+                monitor.y,
+                SRCCOPY | CAPTUREBLT,
+            );
+            if ok == 0 {
+                ok = BitBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    src_w as i32,
+                    src_h as i32,
+                    screen_dc,
+                    monitor.x,
+                    monitor.y,
+                    SRCCOPY,
+                );
+            }
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+            let bgra_len = (src_w as usize) * (src_h as usize) * 4;
+            if ok == 0 {
+                // Dark fallback frame on locked desktop / Session 0 so stream stays alive
+                std::ptr::write_bytes(self.bits_ptr, 18, bgra_len);
+            } else if capture_cursor {
+                draw_cursor_if_visible(self.mem_dc, monitor);
+            }
+
+            let bgra = std::slice::from_raw_parts(self.bits_ptr, bgra_len);
+            Ok((src_w, src_h, bgra))
+        }
+    }
+
     /// Captures the target monitor and returns `(encoded_width, encoded_height, jpeg_bytes)`.
     pub fn capture_jpeg(
         &mut self,
@@ -280,7 +346,7 @@ impl Drop for ScreenCapturer {
     }
 }
 
-unsafe fn draw_cursor_if_visible(mem_dc: HDC, monitor: &MonitorInfo) {
+pub(crate) unsafe fn draw_cursor_if_visible(mem_dc: HDC, monitor: &MonitorInfo) {
     let mut ci: CURSORINFO = std::mem::zeroed();
     ci.cbSize = size_of::<CURSORINFO>() as u32;
     if GetCursorInfo(&mut ci) == 0 || (ci.flags & CURSOR_SHOWING) == 0 || ci.hCursor.is_null() {
