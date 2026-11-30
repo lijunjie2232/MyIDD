@@ -41,11 +41,19 @@ pub struct DisplayConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamConfig {
-    /// Target frames per second (10..=60)
+    /// Video codec: "h264" (default) | "h265" | "jpeg"
+    pub codec: String,
+    /// Encoder backend preference: "auto" (HW -> SW) | "hardware_only" | "software"
+    pub encoder_preference: String,
+    /// Target bitrate in kbps for H.264 / H.265 (500..=50000)
+    pub bitrate_kbps: u32,
+    /// Keyframe (IDR) interval in seconds (1..=10)
+    pub keyframe_interval_sec: u32,
+    /// Target frames per second (5..=120)
     pub fps: u32,
-    /// JPEG quality (30..=95)
+    /// JPEG quality (25..=98)
     pub quality: u8,
-    /// Downscale factor (0.5, 0.75, 1.0)
+    /// Downscale factor (0.25..=1.0)
     pub scale: f32,
     /// Draw the Windows mouse cursor onto captured frames
     pub capture_cursor: bool,
@@ -98,7 +106,11 @@ impl Default for DisplayConfig {
 impl Default for StreamConfig {
     fn default() -> Self {
         Self {
-            fps: 30,
+            codec: "h264".to_string(),
+            encoder_preference: "auto".to_string(),
+            bitrate_kbps: 4000,
+            keyframe_interval_sec: 2,
+            fps: 60,
             quality: 75,
             scale: 1.0,
             capture_cursor: true,
@@ -131,10 +143,28 @@ impl ServerConfig {
         if self.discovery_port == 0 {
             self.discovery_port = 19801;
         }
-        self.stream.fps = self.stream.fps.clamp(5, 60);
+        self.stream.codec = match self.stream.codec.trim().to_ascii_lowercase().as_str() {
+            "h265" | "hevc" => "h265".to_string(),
+            "jpeg" | "jpg" => "jpeg".to_string(),
+            _ => "h264".to_string(),
+        };
+        self.stream.encoder_preference = match self
+            .stream
+            .encoder_preference
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "hardware_only" | "hw" => "hardware_only".to_string(),
+            "software" | "sw" => "software".to_string(),
+            _ => "auto".to_string(),
+        };
+        self.stream.bitrate_kbps = self.stream.bitrate_kbps.clamp(500, 50_000);
+        self.stream.keyframe_interval_sec = self.stream.keyframe_interval_sec.clamp(1, 10);
+        self.stream.fps = self.stream.fps.clamp(5, 120);
         self.stream.quality = self.stream.quality.clamp(25, 98);
         self.stream.scale = self.stream.scale.clamp(0.25, 1.0);
-        if ![30, 60, 120].contains(&self.display.refresh_rate) {
+        if ![30, 60, 90, 120, 144].contains(&self.display.refresh_rate) {
             self.display.refresh_rate = 60;
         }
         if self.display.full_idd_control {
@@ -214,7 +244,7 @@ mod tests {
 
         assert_eq!(cfg.listen_port, 19800);
         assert_eq!(cfg.discovery_port, 19801);
-        assert_eq!(cfg.stream.fps, 60);
+        assert_eq!(cfg.stream.fps, 120);
         assert_eq!(cfg.stream.quality, 25);
         assert_eq!(cfg.stream.scale, 1.0);
         assert_eq!(cfg.display.refresh_rate, 60);
