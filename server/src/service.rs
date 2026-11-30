@@ -1,4 +1,4 @@
-use crate::server;
+use crate::{display, idd_control, server};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -14,20 +14,22 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
-    OpenServiceW, RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-    StartServiceW, SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
-    SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_ERROR_NORMAL, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
-    SERVICE_WIN32_OWN_PROCESS,
+    OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SetServiceStatus,
+    StartServiceCtrlDispatcherW, StartServiceW, SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN,
+    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONTROL_SHUTDOWN,
+    SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, TerminateProcess,
-    WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateEventW, CreateProcessAsUserW, GetCurrentProcess, OpenEventW, OpenProcessToken,
+    ResetEvent, SetEvent, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+    PROCESS_INFORMATION, STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE,
 };
 
 pub const SERVICE_NAME: &str = "MyIddHostService";
 pub const SERVICE_DISPLAY_NAME: &str = "MyIDD Remote Display Host Service";
+const AGENT_STOP_EVENT_NAME: &str = r"Global\MyIddAgentStopEvent";
 
 static STOP_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -116,17 +118,29 @@ pub fn uninstall_service() -> Result<(), String> {
         if svc.is_null() {
             let err = GetLastError();
             CloseServiceHandle(scm);
+            display::restore_displays_on_shutdown();
             return Err(format!("OpenServiceW failed (error {})", err));
         }
 
         let mut status: SERVICE_STATUS = std::mem::zeroed();
         let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
-        std::thread::sleep(Duration::from_millis(500));
+        // Wait up to 5 seconds for the service & its desktop agent to finish display cleanup
+        for _ in 0..50 {
+            if QueryServiceStatus(svc, &mut status) != 0 && status.dwCurrentState == SERVICE_STOPPED
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
 
         let ok = DeleteService(svc);
         let err = GetLastError();
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
+
+        // Always unplug any virtual displays and recover detached physical monitors directly
+        // in the uninstalling interactive session as a guaranteed safety net.
+        display::restore_displays_on_shutdown();
 
         if ok == 0 {
             return Err(format!("DeleteService failed (error {})", err));
@@ -204,6 +218,14 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         .cloned()
         .unwrap_or_else(crate::config::ServerConfig::default_config_path);
 
+    // Create named stop event so we can ask the interactive desktop agent to shut down
+    // cleanly (unplugging virtual displays & restoring physical monitors in Session 1+).
+    let stop_event_name = to_wide(AGENT_STOP_EVENT_NAME);
+    let stop_event = CreateEventW(std::ptr::null(), 1, 0, stop_event_name.as_ptr());
+    if !stop_event.is_null() {
+        ResetEvent(stop_event);
+    }
+
     // Session 0 Isolation Supervisor:
     // Windows Services run in Session 0 and cannot directly capture the user's desktop
     // or call SendInput to Session 1+. We spawn `myidd-server.exe --agent` in the active
@@ -226,6 +248,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         }
 
         if active_child.is_none() && session_id != 0xFFFF_FFFF {
+            if !stop_event.is_null() {
+                ResetEvent(stop_event);
+            }
             if let Some(proc_handle) = spawn_session_agent(session_id, &cfg_path) {
                 active_child = Some((session_id, proc_handle));
             } else {
@@ -237,9 +262,24 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         std::thread::sleep(Duration::from_millis(500));
     }
 
+    // Signal agent to shut down gracefully so it can restore displays in the active desktop session
+    if !stop_event.is_null() {
+        SetEvent(stop_event);
+    }
     if let Some((_, child_proc)) = active_child {
-        TerminateProcess(child_proc, 0);
+        if WaitForSingleObject(child_proc, 4000) != WAIT_OBJECT_0 {
+            TerminateProcess(child_proc, 0);
+        }
         CloseHandle(child_proc);
+    }
+    if !stop_event.is_null() {
+        CloseHandle(stop_event);
+    }
+
+    // Safety net from Session 0: ensure the IDD virtual display is unplugged even if no agent ran
+    let idd = idd_control::query_status();
+    if idd.driver_connected && idd.plugged {
+        let _ = idd_control::unplug_virtual_monitor();
     }
 
     set_service_status(SERVICE_STOPPED, 0);
@@ -364,5 +404,22 @@ unsafe fn set_service_status(state: u32, exit_code: u32) {
 
 /// Runs the server in interactive desktop agent mode (invoked by the Windows Service).
 pub fn run_agent(config_path: PathBuf) -> Result<(), String> {
-    server::run_server(config_path, None, true, None)
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let watcher_flag = Arc::clone(&stop_flag);
+    std::thread::spawn(move || {
+        let ev_name = to_wide(AGENT_STOP_EVENT_NAME);
+        unsafe {
+            let ev = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, ev_name.as_ptr());
+            if !ev.is_null() {
+                while !watcher_flag.load(Ordering::Relaxed) {
+                    if WaitForSingleObject(ev, 250) == WAIT_OBJECT_0 {
+                        watcher_flag.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+                CloseHandle(ev);
+            }
+        }
+    });
+    server::run_server(config_path, None, true, Some(stop_flag))
 }

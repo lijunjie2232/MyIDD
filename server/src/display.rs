@@ -4,11 +4,15 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use windows_sys::Win32::Devices::Display::{
+    SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_NORESET,
     CDS_SET_PRIMARY, CDS_UPDATEREGISTRY, DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE,
-    DISPLAY_DEVICE_PRIMARY_DEVICE, DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL, DM_DISPLAYFREQUENCY,
-    DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS,
+    DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICE_PRIMARY_DEVICE, DISP_CHANGE_SUCCESSFUL,
+    DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION,
+    ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,6 +259,11 @@ pub fn apply_display_config(
     } else {
         cfg.display.monitor_role.as_str()
     };
+
+    // If not in exclusive virtual-only mode, recover any previously detached physical monitors
+    if effective_role != "only" && recover_detached_physical_monitors(false) > 0 {
+        monitors = enumerate_monitors();
+    }
 
     // If there are multiple monitors and we have a virtual monitor, enforce its role
     if monitors.len() >= 2 {
@@ -506,6 +515,288 @@ fn commit_display_changes() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Finds a reasonable display mode for a detached physical monitor (registry mode first,
+/// otherwise the highest-resolution 32-bpp mode preferring 60 Hz).
+unsafe fn find_restore_mode(device_name: &[u16]) -> Option<DEVMODEW> {
+    let mut dm: DEVMODEW = std::mem::zeroed();
+    dm.dmSize = size_of::<DEVMODEW>() as u16;
+    if EnumDisplaySettingsW(device_name.as_ptr(), ENUM_REGISTRY_SETTINGS, &mut dm) != 0
+        && dm.dmPelsWidth >= 640
+        && dm.dmPelsHeight >= 480
+    {
+        return Some(dm);
+    }
+
+    let mut best: Option<DEVMODEW> = None;
+    let mut mode_idx: u32 = 0;
+    loop {
+        let mut cand: DEVMODEW = std::mem::zeroed();
+        cand.dmSize = size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(device_name.as_ptr(), mode_idx, &mut cand) == 0 {
+            break;
+        }
+        mode_idx += 1;
+        if cand.dmPelsWidth < 640 || cand.dmPelsHeight < 480 {
+            continue;
+        }
+        let take = match best {
+            None => true,
+            Some(ref cur) => {
+                let cand_area = (cand.dmPelsWidth as u64) * (cand.dmPelsHeight as u64);
+                let cur_area = (cur.dmPelsWidth as u64) * (cur.dmPelsHeight as u64);
+                if cand_area != cur_area {
+                    cand_area > cur_area
+                } else if cand.dmBitsPerPel != cur.dmBitsPerPel {
+                    cand.dmBitsPerPel > cur.dmBitsPerPel
+                } else if cand.dmDisplayFrequency == 60 && cur.dmDisplayFrequency != 60 {
+                    true
+                } else {
+                    cand.dmDisplayFrequency > cur.dmDisplayFrequency && cur.dmDisplayFrequency != 60
+                }
+            }
+        };
+        if take {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+/// Re-attaches any connected physical monitors that were previously detached ("banned")
+/// via `ChangeDisplaySettingsExW` (e.g., by `full_idd_control` or `monitor_role == "only"`).
+/// Returns the number of detached physical monitors found.
+pub fn recover_detached_physical_monitors(force_ccd_extend: bool) -> usize {
+    crate::capture::attach_to_input_desktop();
+
+    let mut active_physical: Vec<MonitorInfo> = enumerate_monitors()
+        .into_iter()
+        .filter(|m| !m.is_virtual)
+        .collect();
+
+    let mut detached_devices: Vec<(String, Vec<u16>)> = Vec::new();
+    let mut idx: u32 = 0;
+    unsafe {
+        loop {
+            let mut dd: DISPLAY_DEVICEW = std::mem::zeroed();
+            dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            if EnumDisplayDevicesW(std::ptr::null(), idx, &mut dd, 0) == 0 {
+                break;
+            }
+            idx += 1;
+
+            if (dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 {
+                continue;
+            }
+            let adapter_name = wide_to_string(&dd.DeviceString);
+            if is_virtual_adapter(&adapter_name) {
+                continue;
+            }
+            if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0 {
+                continue;
+            }
+
+            // Confirm an actual physical monitor is attached to this adapter output
+            let mut mon_dd: DISPLAY_DEVICEW = std::mem::zeroed();
+            mon_dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            if EnumDisplayDevicesW(dd.DeviceName.as_ptr(), 0, &mut mon_dd, 0) != 0 {
+                let dev_name = wide_to_string(&dd.DeviceName);
+                let dev_wide = str_to_wide(&dev_name);
+                detached_devices.push((dev_name, dev_wide));
+            }
+        }
+    }
+
+    let detached_count = detached_devices.len();
+    if detached_count == 0 && !force_ccd_extend {
+        return 0;
+    }
+
+    if detached_count > 0 {
+        println!(
+            "[display] Recovering {} detached physical monitor(s)...",
+            detached_count
+        );
+        let mut has_primary = active_physical.iter().any(|m| m.is_primary);
+        let mut next_x: i32 = active_physical
+            .iter()
+            .map(|m| m.x + m.width as i32)
+            .max()
+            .unwrap_or(0);
+
+        let mut staged_any = false;
+        for (dev_name, dev_wide) in &detached_devices {
+            unsafe {
+                if let Some(mut dm) = find_restore_mode(dev_wide) {
+                    let set_primary = !has_primary;
+                    let (pos_x, pos_y) = if set_primary {
+                        (0, 0)
+                    } else {
+                        (next_x, 0)
+                    };
+                    dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+                    if dm.dmBitsPerPel == 0 {
+                        dm.dmBitsPerPel = 32;
+                    }
+                    if dm.dmDisplayFrequency > 0 {
+                        dm.dmFields |= DM_DISPLAYFREQUENCY;
+                    }
+                    dm.Anonymous1.Anonymous2.dmPosition.x = pos_x;
+                    dm.Anonymous1.Anonymous2.dmPosition.y = pos_y;
+
+                    let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+                    if set_primary {
+                        flags |= CDS_SET_PRIMARY;
+                    }
+                    let mut res = ChangeDisplaySettingsExW(
+                        dev_wide.as_ptr(),
+                        &dm,
+                        std::ptr::null_mut(),
+                        flags,
+                        std::ptr::null(),
+                    );
+                    if res != DISP_CHANGE_SUCCESSFUL && (dm.dmFields & DM_DISPLAYFREQUENCY) != 0 {
+                        dm.dmFields &= !DM_DISPLAYFREQUENCY;
+                        res = ChangeDisplaySettingsExW(
+                            dev_wide.as_ptr(),
+                            &dm,
+                            std::ptr::null_mut(),
+                            flags,
+                            std::ptr::null(),
+                        );
+                    }
+                    if res == DISP_CHANGE_SUCCESSFUL {
+                        staged_any = true;
+                        if set_primary {
+                            has_primary = true;
+                            next_x = next_x.max(dm.dmPelsWidth as i32);
+                        } else {
+                            next_x += dm.dmPelsWidth as i32;
+                        }
+                        println!(
+                            "[display] Staged physical monitor recovery: {} ({}x{} at {},{})",
+                            dev_name, dm.dmPelsWidth, dm.dmPelsHeight, pos_x, pos_y
+                        );
+                    }
+                }
+            }
+        }
+        if staged_any {
+            let _ = commit_display_changes();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            active_physical = enumerate_monitors()
+                .into_iter()
+                .filter(|m| !m.is_virtual)
+                .collect();
+        }
+    }
+
+    // Use Windows CCD SetDisplayConfig (Win+P -> Extend) if requested or if any physical
+    // monitor is still inactive, ensuring Windows display topology database is fully restored.
+    if force_ccd_extend || detached_count > 0 || active_physical.is_empty() {
+        unsafe {
+            let mut rc = SetDisplayConfig(
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                SDC_TOPOLOGY_EXTEND | SDC_APPLY,
+            );
+            if rc != 0 {
+                rc = SetDisplayConfig(
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    SDC_TOPOLOGY_EXTERNAL | SDC_APPLY,
+                );
+            }
+            if rc != 0 {
+                let _ = SetDisplayConfig(
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    SDC_TOPOLOGY_INTERNAL | SDC_APPLY,
+                );
+            }
+        }
+    }
+
+    detached_count
+}
+
+/// Called when the server stops or is uninstalled:
+/// 1. Recovers any detached/banned physical monitors so the desktop stays visible.
+/// 2. Unplugs the MyIDD virtual display (and detaches any leftover virtual displays).
+/// 3. Ensures physical monitors are active and extended cleanly.
+pub fn restore_displays_on_shutdown() {
+    crate::capture::attach_to_input_desktop();
+    println!("[display] Cleaning up virtual displays and recovering physical monitors...");
+
+    // 1. Recover detached physical monitors first so unplugging virtual display won't leave 0 screens
+    let recovered_before = recover_detached_physical_monitors(false);
+
+    // 2. Unplug the MyIDD virtual display via the driver control pipe
+    let mut unplugged_virtual = false;
+    let idd = idd_control::query_status();
+    if idd.driver_connected && idd.plugged {
+        let st = idd_control::unplug_virtual_monitor();
+        if let Some(err) = st.message {
+            eprintln!("[display] Virtual display unplug note: {}", err);
+        } else {
+            println!("[display] Unplugged MyIDD virtual display.");
+            unplugged_virtual = true;
+            // Wait up to 1.2s for Windows to remove the virtual monitor
+            let start = std::time::Instant::now();
+            while start.elapsed().as_millis() < 1200 {
+                let mons = enumerate_monitors();
+                if !mons.iter().any(|m| is_myidd_adapter(&m.adapter_name)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    // 3. If any virtual display is still active alongside physical monitors, detach it
+    let monitors = enumerate_monitors();
+    let phys: Vec<MonitorInfo> = monitors.iter().filter(|m| !m.is_virtual).cloned().collect();
+    let virts: Vec<MonitorInfo> = monitors.iter().filter(|m| m.is_virtual).cloned().collect();
+    if !virts.is_empty() && !phys.is_empty() {
+        if !phys.iter().any(|m| m.is_primary) {
+            if let Some(first_phys) = phys.first() {
+                let _ = stage_monitor_mode(
+                    &first_phys.device_name,
+                    0,
+                    0,
+                    first_phys.width,
+                    first_phys.height,
+                    first_phys.refresh_hz,
+                    true,
+                );
+            }
+        }
+        for v in &virts {
+            let _ = detach_monitor(&v.device_name);
+        }
+        let _ = commit_display_changes();
+        unplugged_virtual = true;
+    }
+
+    // 4. Final pass: if any physical monitor was detached or a virtual monitor was just removed
+    //    and no physical monitor is active yet, apply CCD Extend topology to wake all physical screens.
+    let after_phys = physical_monitor_count(&enumerate_monitors());
+    let need_ccd = recovered_before > 0 || (unplugged_virtual && after_phys == 0);
+    let recovered_after = recover_detached_physical_monitors(need_ccd);
+
+    if recovered_before > 0 || recovered_after > 0 || unplugged_virtual {
+        println!(
+            "[display] Shutdown display cleanup complete (active physical monitors: {}).",
+            physical_monitor_count(&enumerate_monitors())
+        );
+    }
 }
 
 #[cfg(test)]
