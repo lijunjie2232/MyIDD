@@ -10,8 +10,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRect, Qt, Signal
-from PySide6.QtGui import QKeyEvent, QMouseEvent, QPainter, QPixmap, QWheelEvent
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QKeyEvent, QMouseEvent, QPainter, QPixmap, QWheelEvent
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -35,6 +35,8 @@ from protocol import (
     BTN_RIGHT,
     BTN_X1,
     BTN_X2,
+    CODEC_JPEG,
+    DEFAULT_DISCOVERY_PORT,
     DEFAULT_PORT,
     MOUSE_DOWN,
     MOUSE_MOVE,
@@ -43,11 +45,13 @@ from protocol import (
     MOUSE_WHEEL_V,
     MSG_CONFIG_STATE,
     MSG_DRIVER_ACTION,
+    MSG_FRAME_ACK,
     MSG_GET_CONFIG,
     MSG_HELLO,
     MSG_PONG,
     MSG_UPDATE_CONFIG,
     MSG_VIDEO_FRAME,
+    MSG_VIDEO_FRAME_V2,
     MSG_WELCOME,
     discover_lan_hosts,
     pack_frame,
@@ -58,7 +62,9 @@ from protocol import (
     read_frame,
     unpack_pong,
     unpack_video_frame,
+    unpack_video_frame_v2,
 )
+from video_decoder import HardwareVideoDecoder, supported_codecs
 
 # Comprehensive Qt.Key -> Windows Virtual-Key map (used when nativeVirtualKey is 0 or VK_PROCESSKEY 0xE5)
 QT_TO_WIN_VK = {
@@ -145,7 +151,7 @@ class ClientSession(QObject):
 
     connected = Signal(dict, dict)  # config, status
     disconnected = Signal(str)
-    frame_received = Signal(int, int, bytes)  # width, height, jpeg_bytes
+    frame_ready = Signal()  # coalesced signal: UI reads latest frame via take_latest_frame()
     config_updated = Signal(dict, dict, str)  # config, status, error_or_empty
     latency_updated = Signal(float)  # rtt_ms
 
@@ -153,8 +159,46 @@ class ClientSession(QObject):
         super().__init__()
         self._sock: Optional[socket.socket] = None
         self._send_lock = threading.Lock()
+        self._frame_lock = threading.Lock()
+        self._latest_frame: Optional[tuple[QImage, int, int, str, float]] = None
+        self._pending_frames = 0
+        self._pending_bytes = 0
+        self._frame_notified = False
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        self._preferred_decoder = "auto"
+        self._ping_interval_sec = 2.0
+
+    def _publish_frame(
+        self, img: QImage, w: int, h: int, byte_len: int, label: str, decode_ms: float
+    ) -> None:
+        should_emit = False
+        with self._frame_lock:
+            self._latest_frame = (img, w, h, label, decode_ms)
+            self._pending_frames += 1
+            self._pending_bytes += byte_len
+            if not self._frame_notified:
+                self._frame_notified = True
+                should_emit = True
+        if should_emit:
+            self.frame_ready.emit()
+
+    def take_latest_frame(self) -> Optional[tuple[QImage, int, int, int, int, str, float]]:
+        with self._frame_lock:
+            self._frame_notified = False
+            if self._latest_frame is None:
+                return None
+            img, w, h, label, decode_ms = self._latest_frame
+            frames = self._pending_frames
+            nbytes = self._pending_bytes
+            self._latest_frame = None
+            self._pending_frames = 0
+            self._pending_bytes = 0
+            return (img, w, h, frames, nbytes, label, decode_ms)
+
+    def set_client_options(self, decoder_backend: str, ping_interval_sec: float) -> None:
+        self._preferred_decoder = decoder_backend or "auto"
+        self._ping_interval_sec = max(0.5, min(30.0, float(ping_interval_sec)))
 
     @property
     def is_connected(self) -> bool:
@@ -217,12 +261,21 @@ class ClientSession(QObject):
         try:
             sock = socket.create_connection((host, port), timeout=5.0)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 128 * 1024)
+            except OSError:
+                pass
             sock.settimeout(10.0)
             self._sock = sock
 
             hello = pack_json_frame(
                 MSG_HELLO,
-                {"pin": pin, "client_name": socket.gethostname()},
+                {
+                    "pin": pin,
+                    "client_name": socket.gethostname(),
+                    "supported_codecs": supported_codecs(),
+                    "flow_control": True,
+                },
             )
             sock.sendall(hello)
 
@@ -238,25 +291,46 @@ class ClientSession(QObject):
             # Start lightweight ping thread for live latency stats
             threading.Thread(target=self._ping_loop, daemon=True).start()
 
-            # Use blocking recv after handshake so a slow frame can never time out mid-frame
-            # and desynchronize the stream. disconnect_from_host() shuts down the socket to unblock.
-            sock.settimeout(None)
-            while self._running:
-                mtype, data = read_frame(sock)
-                if mtype == MSG_VIDEO_FRAME:
-                    w, h, _ts, jpeg = unpack_video_frame(data)
-                    self.frame_received.emit(w, h, jpeg)
-                elif mtype == MSG_CONFIG_STATE:
-                    msg = json.loads(data.decode("utf-8"))
-                    self.config_updated.emit(
-                        msg.get("config", {}),
-                        msg.get("status", {}),
-                        msg.get("error") or "",
-                    )
-                elif mtype == MSG_PONG:
-                    sent_ms = unpack_pong(data)
-                    rtt = max(0.0, time.time() * 1000.0 - sent_ms)
-                    self.latency_updated.emit(rtt)
+            ack_frame = pack_frame(MSG_FRAME_ACK)
+            decoder = HardwareVideoDecoder(self._preferred_decoder)
+            try:
+                # Use blocking recv after handshake so a slow frame can never time out mid-frame
+                # and desynchronize the stream. disconnect_from_host() shuts down the socket to unblock.
+                sock.settimeout(None)
+                while self._running:
+                    decoder.set_preferred_backend(self._preferred_decoder)
+                    mtype, data = read_frame(sock)
+                    if mtype == MSG_VIDEO_FRAME:
+                        w, h, _ts, jpeg = unpack_video_frame(data)
+                        t0 = time.perf_counter()
+                        img = decoder.decode(CODEC_JPEG, jpeg)
+                        dec_ms = (time.perf_counter() - t0) * 1000.0
+                        self.send_raw(ack_frame)
+                        if img is not None:
+                            self._publish_frame(img, w, h, len(jpeg), decoder.backend_label, dec_ms)
+                    elif mtype == MSG_VIDEO_FRAME_V2:
+                        codec_id, _flags, w, h, _ts, payload_bytes = unpack_video_frame_v2(data)
+                        t0 = time.perf_counter()
+                        img = decoder.decode(codec_id, payload_bytes)
+                        dec_ms = (time.perf_counter() - t0) * 1000.0
+                        self.send_raw(ack_frame)
+                        if img is not None:
+                            self._publish_frame(
+                                img, w, h, len(payload_bytes), decoder.backend_label, dec_ms
+                            )
+                    elif mtype == MSG_CONFIG_STATE:
+                        msg = json.loads(data.decode("utf-8"))
+                        self.config_updated.emit(
+                            msg.get("config", {}),
+                            msg.get("status", {}),
+                            msg.get("error") or "",
+                        )
+                    elif mtype == MSG_PONG:
+                        sent_ms = unpack_pong(data)
+                        rtt = max(0.0, time.time() * 1000.0 - sent_ms)
+                        self.latency_updated.emit(rtt)
+            finally:
+                decoder.reset()
         except Exception as exc:
             reason = str(exc)
         finally:
@@ -265,7 +339,7 @@ class ClientSession(QObject):
 
     def _ping_loop(self) -> None:
         while self._running:
-            time.sleep(2.0)
+            time.sleep(self._ping_interval_sec)
             if not self._running:
                 break
             self.send_raw(pack_ping(int(time.time() * 1000)))
@@ -277,9 +351,12 @@ class RemoteScreenWidget(QWidget):
     def __init__(self, session: ClientSession, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._session = session
-        self._pixmap: Optional[QPixmap] = None
+        self._image: Optional[QImage] = None
         self._draw_rect = QRect()
         self._last_move_ts = 0.0
+        self._mouse_min_interval = 1.0 / 120.0
+        self._fit_mode = "keep_aspect"
+        self._smooth_scaling = True
         self._pressed_keys: set[tuple[int, int, int]] = set()
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -288,21 +365,29 @@ class RemoteScreenWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, False)
         self.setStyleSheet("background-color: #0e1117;")
 
-    def update_frame(self, jpeg_bytes: bytes) -> None:
-        pm = QPixmap()
-        if pm.loadFromData(jpeg_bytes, "JPG"):
-            self._pixmap = pm
+    def set_render_options(
+        self, fit_mode: str, smooth_scaling: bool, mouse_rate_hz: int
+    ) -> None:
+        self._fit_mode = fit_mode if fit_mode in ("keep_aspect", "stretch", "native_1to1") else "keep_aspect"
+        self._smooth_scaling = bool(smooth_scaling)
+        rate = max(30, min(240, int(mouse_rate_hz)))
+        self._mouse_min_interval = 1.0 / float(rate)
+        self.update()
+
+    def update_image(self, image: QImage) -> None:
+        if not image.isNull():
+            self._image = image
             self.update()
 
     def clear_frame(self) -> None:
-        self._pixmap = None
+        self._image = None
         self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.fillRect(self.rect(), Qt.GlobalColor.black)
 
-        if self._pixmap is None or self._pixmap.isNull():
+        if self._image is None or self._image.isNull():
             painter.setPen(Qt.GlobalColor.gray)
             painter.drawText(
                 self.rect(),
@@ -312,15 +397,28 @@ class RemoteScreenWidget(QWidget):
             self._draw_rect = QRect()
             return
 
-        scaled = self._pixmap.scaled(
-            self.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
+        iw = self._image.width()
+        ih = self._image.height()
+        ww = self.width()
+        wh = self.height()
+
+        if self._fit_mode == "stretch":
+            dw, dh = ww, wh
+        elif self._fit_mode == "native_1to1":
+            dw, dh = iw, ih
+        else:
+            scale = min(ww / max(iw, 1), wh / max(ih, 1))
+            dw = max(1, int(round(iw * scale)))
+            dh = max(1, int(round(ih * scale)))
+
+        x = (ww - dw) // 2
+        y = (wh - dh) // 2
+        self._draw_rect = QRect(x, y, dw, dh)
+        painter.setRenderHint(
+            QPainter.RenderHint.SmoothPixmapTransform,
+            self._smooth_scaling and (dw != iw or dh != ih),
         )
-        x = (self.width() - scaled.width()) // 2
-        y = (self.height() - scaled.height()) // 2
-        self._draw_rect = QRect(x, y, scaled.width(), scaled.height())
-        painter.drawPixmap(self._draw_rect, scaled)
+        painter.drawImage(self._draw_rect, self._image)
 
     def _map_pos(self, pos: QPointF) -> Optional[tuple[float, float]]:
         r = self._draw_rect
@@ -350,7 +448,7 @@ class RemoteScreenWidget(QWidget):
         if not self._session.is_connected:
             return
         now = time.monotonic()
-        if now - self._last_move_ts < 0.008:  # ~120 Hz cap
+        if now - self._last_move_ts < self._mouse_min_interval:
             return
         mapped = self._map_pos(event.position())
         if mapped:
@@ -473,6 +571,14 @@ def load_client_settings(path: Path = CLIENT_SETTINGS_PATH) -> Dict[str, Any]:
         "window_width": 1280,
         "window_height": 780,
         "maximized": False,
+        "decoder_backend": "auto",
+        "fit_mode": "keep_aspect",
+        "smooth_scaling": True,
+        "mouse_rate_hz": 120,
+        "ping_interval_sec": 2,
+        "discovery_port": DEFAULT_DISCOVERY_PORT,
+        "auto_reconnect": False,
+        "show_stats": True,
     }
     try:
         if path.exists():
@@ -516,9 +622,14 @@ class MainWindow(QMainWindow):
         self._fps_last_ts = time.monotonic()
         self._last_rtt_ms = 0.0
         self._last_res = ""
+        self._user_disconnected = False
+        self._reconnect_timer = QTimer(self)
+        self._reconnect_timer.setSingleShot(True)
+        self._reconnect_timer.timeout.connect(self._attempt_reconnect)
 
         self._build_ui()
         self._apply_saved_settings()
+        self._apply_client_preferences()
         self._loading_settings = False
         self._wire_signals()
 
@@ -562,8 +673,8 @@ class MainWindow(QMainWindow):
         )
         self.connect_btn.clicked.connect(self._toggle_connect)
 
-        self.config_btn = QPushButton("Host Config")
-        self.config_btn.setEnabled(False)
+        self.config_btn = QPushButton("Settings")
+        self.config_btn.setToolTip("Configure Server, Virtual Display Driver, and Client Preferences")
         self.config_btn.clicked.connect(self._open_config_dialog)
 
         self.cad_btn = QPushButton("Ctrl+Alt+Del")
@@ -661,14 +772,42 @@ class MainWindow(QMainWindow):
         self.pin_edit.textChanged.connect(lambda _: self._save_current_settings())
         self.session.connected.connect(self._on_connected)
         self.session.disconnected.connect(self._on_disconnected)
-        self.session.frame_received.connect(self._on_frame)
+        self.session.frame_ready.connect(self._on_frame_ready)
         self.session.config_updated.connect(self._on_config_updated)
         self.session.latency_updated.connect(self._on_latency)
 
+    def _apply_client_preferences(self) -> None:
+        self.session.set_client_options(
+            str(self._settings.get("decoder_backend", "auto")),
+            float(self._settings.get("ping_interval_sec", 2)),
+        )
+        self.screen.set_render_options(
+            str(self._settings.get("fit_mode", "keep_aspect")),
+            bool(self._settings.get("smooth_scaling", True)),
+            int(self._settings.get("mouse_rate_hz", 120)),
+        )
+        self.stats_label.setVisible(bool(self._settings.get("show_stats", True)))
+
+    def _on_apply_client_settings(self, updated_client: Dict[str, Any]) -> None:
+        self._settings.update(updated_client)
+        self._apply_client_preferences()
+        self._save_current_settings()
+        self.statusBar().showMessage("Client preferences saved.")
+
+    def _clear_recent_hosts(self) -> None:
+        self._settings["recent_hosts"] = []
+        self._save_current_settings()
+        self.lan_combo.blockSignals(True)
+        self.lan_combo.clear()
+        self.lan_combo.addItem("Discovered LAN Hosts...", None)
+        self.lan_combo.blockSignals(False)
+        self.statusBar().showMessage("Recent hosts cleared.")
+
     def _scan_lan(self) -> None:
-        self.statusBar().showMessage("Scanning LAN for MyIDD hosts...")
+        disc_port = int(self._settings.get("discovery_port", DEFAULT_DISCOVERY_PORT))
+        self.statusBar().showMessage(f"Scanning LAN (UDP {disc_port}) for MyIDD hosts...")
         QApplication.processEvents()
-        hosts = discover_lan_hosts()
+        hosts = discover_lan_hosts(discovery_port=disc_port)
         self.lan_combo.blockSignals(True)
         self.lan_combo.clear()
         if not hosts:
@@ -689,9 +828,12 @@ class MainWindow(QMainWindow):
             self.port_spin.setValue(int(info.get("port", DEFAULT_PORT)))
 
     def _toggle_connect(self) -> None:
+        self._reconnect_timer.stop()
         if self.session.is_connected:
+            self._user_disconnected = True
             self.session.disconnect_from_host()
             return
+        self._user_disconnected = False
         host = self.host_edit.text().strip()
         if not host:
             QMessageBox.warning(self, "Missing Host", "Please enter a host IP address.")
@@ -702,7 +844,20 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Connecting to {host}:{port}...")
         self.session.connect_to_host(host, port, pin)
 
+    def _attempt_reconnect(self) -> None:
+        if self.session.is_connected or self._user_disconnected:
+            return
+        host = self.host_edit.text().strip()
+        if not host:
+            return
+        port = self.port_spin.value()
+        pin = self.pin_edit.text()
+        self.connect_btn.setEnabled(False)
+        self.statusBar().showMessage(f"Auto-reconnecting to {host}:{port}...")
+        self.session.connect_to_host(host, port, pin)
+
     def _on_connected(self, cfg: Dict[str, Any], status: Dict[str, Any]) -> None:
+        self._reconnect_timer.stop()
         self.server_config = cfg
         self.server_status = status
         host_name = str(cfg.get("host_name") or self.host_edit.text().strip())
@@ -712,9 +867,11 @@ class MainWindow(QMainWindow):
         self.connect_btn.setStyleSheet(
             "background: #da3633; color: white; font-weight: bold; padding: 4px 12px;"
         )
-        self.config_btn.setEnabled(True)
         self.cad_btn.setEnabled(True)
         self.screen.setFocus()
+        if self.config_dialog is not None:
+            self.config_dialog.set_connected(True)
+            self.config_dialog.refresh_from_server(cfg, status)
         self.statusBar().showMessage(
             f"Connected to {cfg.get('host_name', self.host_edit.text())}."
         )
@@ -725,19 +882,25 @@ class MainWindow(QMainWindow):
         self.connect_btn.setStyleSheet(
             "background: #238636; color: white; font-weight: bold; padding: 4px 12px;"
         )
-        self.config_btn.setEnabled(False)
         self.cad_btn.setEnabled(False)
         self.screen.clear_frame()
         self.stats_label.setText("Idle")
-        self.statusBar().showMessage(f"Disconnected: {reason}")
         if self.config_dialog is not None:
-            self.config_dialog.close()
-            self.config_dialog = None
+            self.config_dialog.set_connected(False)
+        if self._settings.get("auto_reconnect") and not self._user_disconnected:
+            self.statusBar().showMessage(f"Disconnected ({reason}). Reconnecting in 3s...")
+            self._reconnect_timer.start(3000)
+        else:
+            self.statusBar().showMessage(f"Disconnected: {reason}")
 
-    def _on_frame(self, width: int, height: int, jpeg_bytes: bytes) -> None:
-        self.screen.update_frame(jpeg_bytes)
-        self._fps_count += 1
-        self._fps_bytes += len(jpeg_bytes)
+    def _on_frame_ready(self) -> None:
+        item = self.session.take_latest_frame()
+        if item is None:
+            return
+        image, width, height, frame_cnt, byte_len, codec_label, decode_ms = item
+        self.screen.update_image(image)
+        self._fps_count += frame_cnt
+        self._fps_bytes += byte_len
         self._last_res = f"{width}x{height}"
         now = time.monotonic()
         dt = now - self._fps_last_ts
@@ -745,7 +908,7 @@ class MainWindow(QMainWindow):
             fps = self._fps_count / dt
             kbps = (self._fps_bytes / 1024.0) / dt
             self.stats_label.setText(
-                f"{self._last_res} | {fps:.1f} FPS | {self._last_rtt_ms:.1f} ms | {kbps:.0f} KB/s"
+                f"{self._last_res} | {codec_label} | {fps:.1f} FPS | net {self._last_rtt_ms:.1f}ms | dec {decode_ms:.1f}ms | {kbps:.0f} KB/s"
             )
             self._fps_count = 0
             self._fps_bytes = 0
@@ -767,17 +930,24 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Host configuration updated.")
 
     def _open_config_dialog(self) -> None:
-        if not self.session.is_connected:
-            return
+        connected = self.session.is_connected
         if self.config_dialog is None:
             self.config_dialog = HostConfigDialog(
                 self.server_config,
                 self.server_status,
+                client_settings=self._settings,
+                is_connected=connected,
                 on_apply=self.session.update_config,
+                on_apply_client=self._on_apply_client_settings,
                 on_driver_action=self.session.send_driver_action,
+                on_clear_recent=self._clear_recent_hosts,
                 parent=self,
             )
-        self.session.request_config()
+        else:
+            self.config_dialog.set_connected(connected)
+            self.config_dialog.refresh_client_settings(self._settings)
+        if connected:
+            self.session.request_config()
         self.config_dialog.show()
         self.config_dialog.raise_()
         self.config_dialog.activateWindow()
