@@ -5,11 +5,9 @@ site_url = "https://example.github.io/my_idd"
 copyright = "&copy; 2026 MyIDD Project"
 
 nav = [
-    { "ホーム" = "ja/index.md" },
-    { "ホストサーバー" = "ja/server.md" },
-    { "クライアント" = "ja/client.md" },
-    { "ディスプレイドライバー" = "ja/driver.md" },
-    { "CI / リリース" = "ja/ci.md" },
+    { "日本語" = ["ja/index.md", "ja/server.md", "ja/client.md", "ja/driver.md", "ja/ci.md"] },
+    { "English" = ["en/index.md", "en/server.md", "en/client.md", "en/driver.md", "en/ci.md"] },
+    { "繁體中文" = ["zh-TW/index.md", "zh-TW/server.md", "zh-TW/client.md", "zh-TW/driver.md", "zh-TW/ci.md"] },
 ]
 
 [project.theme]
@@ -21,6 +19,7 @@ features = [
     "navigation.tabs",
     "navigation.top",
     "navigation.path",
+    "navigation.indexes",
     "content.code.copy",
 ]
 
