@@ -11,6 +11,8 @@ pub const MSG_UPDATE_CONFIG: u8 = 0x08;
 pub const MSG_DRIVER_ACTION: u8 = 0x09;
 pub const MSG_PING: u8 = 0x0A;
 pub const MSG_PONG: u8 = 0x0B;
+pub const MSG_VIDEO_FRAME_V2: u8 = 0x0C;
+pub const MSG_FRAME_ACK: u8 = 0x0D;
 
 pub const DISCOVERY_MAGIC: &[u8] = b"MYIDD_DISCOVER_V1";
 const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;

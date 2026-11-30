@@ -1,19 +1,48 @@
 use crate::capture::ScreenCapturer;
 use crate::config::ServerConfig;
 use crate::display::{self, MonitorInfo};
+use crate::dxgi_capture::{DxgiCaptureStatus, DxgiCapturer};
+use crate::encoder::{EncoderPreference, MfVideoEncoder, VideoCodec};
 use crate::idd_control::{self, IddDriverStatus};
 use crate::input;
 use crate::protocol::{
-    self, DISCOVERY_MAGIC, MSG_CONFIG_STATE, MSG_DRIVER_ACTION, MSG_GET_CONFIG, MSG_HELLO,
-    MSG_KEY_EVENT, MSG_MOUSE_EVENT, MSG_PING, MSG_PONG, MSG_UPDATE_CONFIG, MSG_VIDEO_FRAME,
-    MSG_WELCOME,
+    self, DISCOVERY_MAGIC, MSG_CONFIG_STATE, MSG_DRIVER_ACTION, MSG_FRAME_ACK, MSG_GET_CONFIG,
+    MSG_HELLO, MSG_KEY_EVENT, MSG_MOUSE_EVENT, MSG_PING, MSG_PONG, MSG_UPDATE_CONFIG,
+    MSG_VIDEO_FRAME, MSG_VIDEO_FRAME_V2, MSG_WELCOME,
 };
 use serde::{Deserialize, Serialize};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::System::Console::{
+    SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
+    CTRL_SHUTDOWN_EVENT,
+};
+
+static CONSOLE_STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+    match ctrl_type {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
+        | CTRL_SHUTDOWN_EVENT => {
+            if let Some(flag) = CONSOLE_STOP.get() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            // Give the main loop up to 4 seconds to unplug virtual displays & recover monitors
+            for _ in 0..80 {
+                if CLEANUP_DONE.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            1
+        }
+        _ => 0,
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HostStatus {
@@ -21,6 +50,7 @@ pub struct HostStatus {
     pub active_monitor: Option<MonitorInfo>,
     pub idd: IddDriverStatus,
     pub running_as_service: bool,
+    pub active_encoder: String,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +59,10 @@ struct HelloMsg {
     pin: String,
     #[serde(default)]
     client_name: String,
+    #[serde(default)]
+    supported_codecs: Vec<String>,
+    #[serde(default)]
+    flow_control: bool,
 }
 
 #[derive(Serialize)]
@@ -72,6 +106,7 @@ pub struct SharedState {
     pub shutdown: AtomicBool,
     pub active_clients: AtomicUsize,
     pub display_generation: AtomicU64,
+    pub active_encoder: RwLock<String>,
 }
 
 impl SharedState {
@@ -80,11 +115,13 @@ impl SharedState {
         let monitors = display::enumerate_monitors();
         let active_monitor = display::resolve_target_monitor(&monitors, &cfg);
         let idd = idd_control::query_status();
+        let active_encoder = self.active_encoder.read().unwrap().clone();
         HostStatus {
             monitors,
             active_monitor,
             idd,
             running_as_service: self.running_as_service,
+            active_encoder,
         }
     }
 }
@@ -117,7 +154,20 @@ pub fn run_server(
         shutdown: AtomicBool::new(false),
         active_clients: AtomicUsize::new(0),
         display_generation: AtomicU64::new(0),
+        active_encoder: RwLock::new("Idle".into()),
     });
+
+    let console_stop = if !running_as_service {
+        let flag = Arc::new(AtomicBool::new(false));
+        let _ = CONSOLE_STOP.set(Arc::clone(&flag));
+        CLEANUP_DONE.store(false, Ordering::SeqCst);
+        unsafe {
+            SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+        }
+        Some(flag)
+    } else {
+        None
+    };
 
     // Start UDP LAN discovery beacon responder
     let disc_state = Arc::clone(&state);
@@ -125,7 +175,7 @@ pub fn run_server(
 
     // Start dynamic physical-monitor hotplug watcher
     let watch_state = Arc::clone(&state);
-    std::thread::spawn(move || run_display_watcher(watch_state));
+    let watcher_handle = std::thread::spawn(move || run_display_watcher(watch_state));
 
     let bind_addr = format!("0.0.0.0:{}", listen_port);
     let listener = TcpListener::bind(&bind_addr)
@@ -170,6 +220,10 @@ pub fn run_server(
                 .as_ref()
                 .map(|s| s.load(Ordering::Relaxed))
                 .unwrap_or(false)
+            || console_stop
+                .as_ref()
+                .map(|s| s.load(Ordering::Relaxed))
+                .unwrap_or(false)
         {
             break;
         }
@@ -190,8 +244,12 @@ pub fn run_server(
         }
     }
 
-    state.shutdown.store(true, Ordering::Relaxed);
-    println!("[server] Shutting down.");
+    state.shutdown.store(true, Ordering::SeqCst);
+    println!("[server] Shutting down...");
+    let _ = watcher_handle.join();
+    display::restore_displays_on_shutdown();
+    CLEANUP_DONE.store(true, Ordering::SeqCst);
+    println!("[server] Shutdown complete.");
     Ok(())
 }
 
@@ -314,7 +372,15 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
     let hello: HelloMsg = serde_json::from_slice(&payload).unwrap_or(HelloMsg {
         pin: String::new(),
         client_name: "Unknown".into(),
+        supported_codecs: Vec::new(),
+        flow_control: false,
     });
+    let flow_control_enabled = hello.flow_control;
+    let client_codecs: Vec<String> = hello
+        .supported_codecs
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
 
     let cfg_now = state.config.read().unwrap().clone();
     if !cfg_now.pin.is_empty() && cfg_now.pin != hello.pin {
@@ -358,24 +424,73 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
     let current_monitor: Arc<RwLock<Option<MonitorInfo>>> =
         Arc::new(RwLock::new(state.snapshot_status().active_monitor));
     let client_alive = Arc::new(AtomicBool::new(true));
+    let force_keyframe_req = Arc::new(AtomicBool::new(true));
+    // Sliding-window flow control: keeps at most 2 video frames in flight so TCP buffers
+    // never accumulate multi-frame latency backlog during decoder init or network hiccups.
+    let inflight = Arc::new((Mutex::new(0usize), Condvar::new()));
 
     // 2. Spawn video capture & streaming thread
     let vid_writer = Arc::clone(&writer);
     let vid_state = Arc::clone(&state);
     let vid_monitor = Arc::clone(&current_monitor);
     let vid_alive = Arc::clone(&client_alive);
+    let vid_force_kf = Arc::clone(&force_keyframe_req);
+    let vid_inflight = Arc::clone(&inflight);
     let vid_peer = peer.clone();
+    let vid_codecs = client_codecs;
     let video_thread = std::thread::spawn(move || {
         let mut capturer = ScreenCapturer::new();
+        let mut dxgi: Option<DxgiCapturer> = None;
+        let mut dxgi_retry_after = Instant::now();
+        let mut dxgi_bgra_buf: Vec<u8> = Vec::new();
+        let mut encoder: Option<MfVideoEncoder> = None;
+        let mut active_req_key: Option<(VideoCodec, EncoderPreference, u32, u32, u32, u32, u32)> = None;
+        let mut failed_codec_key: Option<(VideoCodec, EncoderPreference, u32, u32, u32, u32, u32)> = None;
+        let mut last_encoder_desc = String::new();
         let mut last_enum = Instant::now() - Duration::from_secs(5);
+        let mut last_desk_check = Instant::now() - Duration::from_secs(5);
+        let mut last_sent_at = Instant::now() - Duration::from_secs(5);
         let mut last_gen = vid_state.display_generation.load(Ordering::SeqCst);
+        let mut force_keyframe = true;
 
         while vid_alive.load(Ordering::Relaxed) && !vid_state.shutdown.load(Ordering::Relaxed) {
+            // Backpressure: keep at most 1 frame in flight so neither TCP buffers nor the
+            // encoder/decoder pipeline can accumulate multi-frame visual lag.
+            if flow_control_enabled {
+                let (ref lock, ref cvar) = *vid_inflight;
+                let mut count = lock.lock().unwrap();
+                let wait_deadline = Instant::now() + Duration::from_millis(200);
+                while *count >= 1
+                    && vid_alive.load(Ordering::Relaxed)
+                    && !vid_state.shutdown.load(Ordering::Relaxed)
+                {
+                    let Some(rem) = wait_deadline.checked_duration_since(Instant::now()) else {
+                        *count = 0;
+                        break;
+                    };
+                    let (guard, timeout_res) = cvar.wait_timeout(count, rem).unwrap();
+                    count = guard;
+                    if timeout_res.timed_out() {
+                        *count = 0;
+                        break;
+                    }
+                }
+            }
+            if !vid_alive.load(Ordering::Relaxed) || vid_state.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+
             let frame_start = Instant::now();
             let cfg = vid_state.config.read().unwrap().clone();
+            let target_interval = Duration::from_micros(1_000_000 / (cfg.stream.fps.max(1) as u64));
 
-            // Re-enumerate displays immediately on hotplug/topology change or desktop switch, else every 2s
-            let switched = crate::capture::attach_to_input_desktop();
+            // Check desktop switch at most once per second (avoids per-frame kernel overhead)
+            let switched = if last_desk_check.elapsed() >= Duration::from_secs(1) {
+                last_desk_check = Instant::now();
+                crate::capture::attach_to_input_desktop()
+            } else {
+                false
+            };
             let cur_gen = vid_state.display_generation.load(Ordering::SeqCst);
             let gen_changed = cur_gen != last_gen;
             if gen_changed || switched || last_enum.elapsed() >= Duration::from_secs(2) {
@@ -383,8 +498,13 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
                 let chosen = display::resolve_target_monitor(&monitors, &cfg);
                 *vid_monitor.write().unwrap() = chosen;
                 last_enum = Instant::now();
+                if switched {
+                    dxgi = None;
+                }
                 if gen_changed {
                     last_gen = cur_gen;
+                    dxgi = None;
+                    force_keyframe = true;
                     send_config_state(
                         &vid_writer,
                         &vid_state,
@@ -396,40 +516,261 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
 
             let target = vid_monitor.read().unwrap().clone();
             if let Some(mon) = target {
-                match capturer.capture_jpeg(
-                    &mon,
-                    cfg.stream.scale,
-                    cfg.stream.quality,
-                    cfg.stream.capture_cursor,
-                ) {
-                    Ok((w, h, jpeg)) => {
-                        let ts = now_millis();
-                        let mut frame_payload = Vec::with_capacity(12 + jpeg.len());
-                        frame_payload.extend_from_slice(&w.to_be_bytes());
-                        frame_payload.extend_from_slice(&h.to_be_bytes());
-                        frame_payload.extend_from_slice(&ts.to_be_bytes());
-                        frame_payload.extend_from_slice(&jpeg);
+                let desired_codec = negotiate_codec(&cfg.stream.codec, &vid_codecs);
+                let src_w = mon.width.max(1);
+                let src_h = mon.height.max(1);
+                let out_w = (((src_w as f32 * cfg.stream.scale).round() as u32).clamp(64, src_w) & !1).max(64);
+                let out_h = (((src_h as f32 * cfg.stream.scale).round() as u32).clamp(64, src_h) & !1).max(64);
 
-                        let write_res = {
-                            let mut guard = vid_writer.lock().unwrap();
-                            protocol::write_frame(&mut *guard, MSG_VIDEO_FRAME, &frame_payload)
-                        };
-                        if let Err(e) = write_res {
-                            eprintln!("[client {}] Video send closed: {}", vid_peer, e);
-                            vid_alive.store(false, Ordering::Relaxed);
-                            break;
+                let use_mf = desired_codec != VideoCodec::Jpeg;
+                if use_mf {
+                    let pref = EncoderPreference::from_config_str(&cfg.stream.encoder_preference);
+                    let kf_sec = cfg.stream.keyframe_interval_sec.clamp(1, 10);
+                    let key = (
+                        desired_codec,
+                        pref,
+                        out_w,
+                        out_h,
+                        cfg.stream.fps,
+                        cfg.stream.bitrate_kbps,
+                        kf_sec,
+                    );
+                    let need_recreate = active_req_key != Some(key) || encoder.is_none();
+
+                    if need_recreate && failed_codec_key != Some(key) {
+                        encoder = None;
+                        active_req_key = None;
+                        dxgi = None;
+                        match create_encoder_with_fallback(
+                            desired_codec,
+                            &vid_codecs,
+                            out_w,
+                            out_h,
+                            cfg.stream.fps,
+                            cfg.stream.bitrate_kbps,
+                            pref,
+                            kf_sec,
+                        ) {
+                            Ok(enc) => {
+                                let desc = enc.description();
+                                println!("[video] Active encoder: {} ({}x{} @ {}fps, {} kbps)", desc, out_w, out_h, cfg.stream.fps, cfg.stream.bitrate_kbps);
+                                if desc != last_encoder_desc {
+                                    *vid_state.active_encoder.write().unwrap() = desc.clone();
+                                    last_encoder_desc = desc;
+                                }
+                                encoder = Some(enc);
+                                active_req_key = Some(key);
+                                failed_codec_key = None;
+                                force_keyframe = true;
+                            }
+                            Err(e) => {
+                                eprintln!("[video] Hardware/MF encoder unavailable ({}); falling back to JPEG", e);
+                                failed_codec_key = Some(key);
+                            }
                         }
                     }
-                    Err(e) => {
-                        eprintln!("[capture] {}", e);
-                        std::thread::sleep(Duration::from_millis(250));
+                } else {
+                    encoder = None;
+                    active_req_key = None;
+                    failed_codec_key = None;
+                }
+
+                if let Some(ref mut enc) = encoder {
+                    if vid_force_kf.swap(false, Ordering::SeqCst) {
+                        force_keyframe = true;
+                    }
+
+                    // Ensure DXGI Desktop Duplication is initialized for zero-copy GPU capture
+                    let dxgi_ok = dxgi.as_ref().map(|d| d.matches_monitor(&mon)).unwrap_or(false);
+                    if !dxgi_ok && Instant::now() >= dxgi_retry_after {
+                        dxgi = None;
+                        match DxgiCapturer::new(&mon, enc.d3d_device()) {
+                            Ok(d) => {
+                                let zero_copy = enc
+                                    .d3d_device()
+                                    .map(|dev| d.shares_device_with(dev))
+                                    .unwrap_or(false);
+                                println!(
+                                    "[capture] DXGI Desktop Duplication active on {} ({}x{}, zero_copy_gpu={})",
+                                    mon.device_name,
+                                    d.width(),
+                                    d.height(),
+                                    zero_copy
+                                );
+                                dxgi = Some(d);
+                            }
+                            Err(_) => {
+                                dxgi_retry_after = Instant::now() + Duration::from_secs(2);
+                            }
+                        }
+                    }
+
+                    let mut encoded_res: Option<Result<Option<crate::encoder::EncodedFrame>, String>> = None;
+                    let mut used_dxgi_no_change = false;
+                    let mut capture_ts = now_millis();
+
+                    if let Some(ref mut d) = dxgi {
+                        let wait_ms = (target_interval.as_millis() as u32).clamp(2, 16);
+                        match d.acquire_frame(wait_ms, &mon, cfg.stream.capture_cursor) {
+                            DxgiCaptureStatus::FrameReady => {
+                                capture_ts = now_millis();
+                                let same_gpu = enc
+                                    .d3d_device()
+                                    .map(|dev| d.shares_device_with(dev))
+                                    .unwrap_or(false);
+                                if same_gpu {
+                                    encoded_res = Some(enc.encode_d3d11_texture(
+                                        d.gpu_texture(),
+                                        d.width(),
+                                        d.height(),
+                                        force_keyframe,
+                                    ));
+                                } else if let Ok((w, h)) = d.read_bgra(&mut dxgi_bgra_buf) {
+                                    encoded_res = Some(enc.encode_bgra(
+                                        &dxgi_bgra_buf,
+                                        w,
+                                        h,
+                                        force_keyframe,
+                                    ));
+                                }
+                            }
+                            DxgiCaptureStatus::NoChange => {
+                                // Send immediately if a keyframe is needed or keepalive elapsed
+                                let need_refresh = force_keyframe
+                                    || last_sent_at.elapsed() >= Duration::from_millis(500);
+                                if need_refresh && d.has_frame() {
+                                    capture_ts = now_millis();
+                                    let same_gpu = enc
+                                        .d3d_device()
+                                        .map(|dev| d.shares_device_with(dev))
+                                        .unwrap_or(false);
+                                    if same_gpu {
+                                        encoded_res = Some(enc.encode_d3d11_texture(
+                                            d.gpu_texture(),
+                                            d.width(),
+                                            d.height(),
+                                            force_keyframe,
+                                        ));
+                                    } else if let Ok((w, h)) = d.read_bgra(&mut dxgi_bgra_buf) {
+                                        encoded_res = Some(enc.encode_bgra(
+                                            &dxgi_bgra_buf,
+                                            w,
+                                            h,
+                                            force_keyframe,
+                                        ));
+                                    }
+                                } else if !d.has_frame() {
+                                    // Very first frame on a static desktop: grab immediately via GDI
+                                    // so the client sees the screen right away without waiting.
+                                } else {
+                                    used_dxgi_no_change = true;
+                                }
+                            }
+                            DxgiCaptureStatus::Lost(reason) => {
+                                eprintln!("[capture] DXGI lost ({}); falling back temporarily", reason);
+                                dxgi = None;
+                                dxgi_retry_after = Instant::now() + Duration::from_millis(500);
+                            }
+                        }
+                    }
+
+                    // Skip extra sleep when AcquireNextFrame already waited for changes
+                    if used_dxgi_no_change {
+                        continue;
+                    }
+
+                    // Fallback to GDI capture if DXGI wasn't ready or failed
+                    if encoded_res.is_none() {
+                        capture_ts = now_millis();
+                        match capturer.capture_bgra(&mon, cfg.stream.capture_cursor) {
+                            Ok((cap_w, cap_h, bgra)) => {
+                                encoded_res = Some(enc.encode_bgra(bgra, cap_w, cap_h, force_keyframe));
+                            }
+                            Err(e) => {
+                                eprintln!("[capture] {}", e);
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                    }
+
+                    if let Some(res) = encoded_res {
+                        match res {
+                            Ok(Some(frame)) => {
+                                force_keyframe = false;
+                                last_sent_at = Instant::now();
+                                let flags = if frame.is_keyframe { 1u8 } else { 0u8 };
+                                let mut frame_payload = Vec::with_capacity(14 + frame.data.len());
+                                frame_payload.push(frame.codec.wire_id());
+                                frame_payload.push(flags);
+                                frame_payload.extend_from_slice(&frame.width.to_be_bytes());
+                                frame_payload.extend_from_slice(&frame.height.to_be_bytes());
+                                frame_payload.extend_from_slice(&capture_ts.to_be_bytes());
+                                frame_payload.extend_from_slice(&frame.data);
+
+                                let write_res = {
+                                    let mut guard = vid_writer.lock().unwrap();
+                                    protocol::write_frame(&mut *guard, MSG_VIDEO_FRAME_V2, &frame_payload)
+                                };
+                                if let Err(e) = write_res {
+                                    eprintln!("[client {}] Video send closed: {}", vid_peer, e);
+                                    vid_alive.store(false, Ordering::Relaxed);
+                                    break;
+                                }
+                                if flow_control_enabled {
+                                    let (ref lock, _) = *vid_inflight;
+                                    *lock.lock().unwrap() += 1;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                eprintln!("[video] Encode error ({}); resetting encoder", e);
+                                encoder = None;
+                                dxgi = None;
+                                force_keyframe = true;
+                            }
+                        }
+                    }
+                } else {
+                    // JPEG mode (explicit or fallback)
+                    if last_encoder_desc != "JPEG (CPU)" {
+                        *vid_state.active_encoder.write().unwrap() = "JPEG (CPU)".into();
+                        last_encoder_desc = "JPEG (CPU)".into();
+                    }
+                    match capturer.capture_jpeg(
+                        &mon,
+                        cfg.stream.scale,
+                        cfg.stream.quality,
+                        cfg.stream.capture_cursor,
+                    ) {
+                        Ok((w, h, jpeg)) => {
+                            last_sent_at = Instant::now();
+                            let ts = now_millis();
+                            let mut frame_payload = Vec::with_capacity(12 + jpeg.len());
+                            frame_payload.extend_from_slice(&w.to_be_bytes());
+                            frame_payload.extend_from_slice(&h.to_be_bytes());
+                            frame_payload.extend_from_slice(&ts.to_be_bytes());
+                            frame_payload.extend_from_slice(&jpeg);
+
+                            let write_res = {
+                                let mut guard = vid_writer.lock().unwrap();
+                                protocol::write_frame(&mut *guard, MSG_VIDEO_FRAME, &frame_payload)
+                            };
+                            if let Err(e) = write_res {
+                                eprintln!("[client {}] Video send closed: {}", vid_peer, e);
+                                vid_alive.store(false, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[capture] {}", e);
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
                     }
                 }
             } else {
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(200));
             }
 
-            let target_interval = Duration::from_micros(1_000_000 / (cfg.stream.fps.max(1) as u64));
             let elapsed = frame_start.elapsed();
             if elapsed < target_interval {
                 std::thread::sleep(target_interval - elapsed);
@@ -576,6 +917,31 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
                                     note_msg = Some("Virtual display unplugged.".into());
                                 }
                             }
+                            "set_virtual_mode" => {
+                                let st = idd_control::set_virtual_mode(w, h, hz);
+                                if !st.driver_connected || st.message.is_some() {
+                                    ok_flag = false;
+                                    note_msg =
+                                        st.message.or_else(|| Some("IDD set_mode failed".into()));
+                                } else {
+                                    let _ = display::wait_for_virtual_monitor(1800);
+                                    note_msg = Some(format!(
+                                        "Virtual display mode updated to {}x{}@{}Hz.",
+                                        w, h, hz
+                                    ));
+                                }
+                            }
+                            "recover_physical" => {
+                                let recovered = display::recover_detached_physical_monitors(true);
+                                note_msg = Some(format!(
+                                    "Physical monitor recovery ran (re-attached {} detached monitor(s)).",
+                                    recovered
+                                ));
+                            }
+                            "force_keyframe" => {
+                                force_keyframe_req.store(true, Ordering::SeqCst);
+                                note_msg = Some("Requested immediate video keyframe (IDR).".into());
+                            }
                             "apply_topology" => {
                                 if let Err(e) = display::apply_display_config(&cfg, true, false) {
                                     ok_flag = false;
@@ -633,6 +999,12 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
                 }
                 send_config_state(&writer, &state, ok_flag, note_msg);
             }
+            MSG_FRAME_ACK => {
+                let (ref lock, ref cvar) = *inflight;
+                let mut count = lock.lock().unwrap();
+                *count = count.saturating_sub(1);
+                cvar.notify_one();
+            }
             MSG_PING => {
                 let mut w = writer.lock().unwrap();
                 let _ = protocol::write_frame(&mut *w, MSG_PONG, &payload);
@@ -642,6 +1014,11 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
     }
 
     client_alive.store(false, Ordering::Relaxed);
+    {
+        let (ref lock, ref cvar) = *inflight;
+        *lock.lock().unwrap() = 0;
+        cvar.notify_all();
+    }
     let _ = video_thread.join();
     let remaining = state
         .active_clients
@@ -672,6 +1049,56 @@ fn send_config_state(
     if let Ok(bytes) = serde_json::to_vec(&msg) {
         let mut w = writer.lock().unwrap();
         let _ = protocol::write_frame(&mut *w, MSG_CONFIG_STATE, &bytes);
+    }
+}
+
+fn negotiate_codec(configured: &str, client_codecs: &[String]) -> VideoCodec {
+    let preferred = VideoCodec::from_config_str(configured);
+    if preferred == VideoCodec::Jpeg || client_codecs.is_empty() {
+        return VideoCodec::Jpeg;
+    }
+    let supports = |c: VideoCodec| client_codecs.iter().any(|s| s == c.as_str());
+    if supports(preferred) {
+        return preferred;
+    }
+    if preferred == VideoCodec::H265 && supports(VideoCodec::H264) {
+        return VideoCodec::H264;
+    }
+    VideoCodec::Jpeg
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_encoder_with_fallback(
+    preferred: VideoCodec,
+    client_codecs: &[String],
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    pref: EncoderPreference,
+    keyframe_interval_sec: u32,
+) -> Result<MfVideoEncoder, String> {
+    match MfVideoEncoder::new(preferred, width, height, fps, bitrate_kbps, pref, keyframe_interval_sec) {
+        Ok(enc) => Ok(enc),
+        Err(first_err) => {
+            if preferred == VideoCodec::H265 && client_codecs.iter().any(|s| s == "h264") {
+                eprintln!(
+                    "[video] H.265 init failed ({}); trying H.264 fallback...",
+                    first_err
+                );
+                MfVideoEncoder::new(
+                    VideoCodec::H264,
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                    pref,
+                    keyframe_interval_sec,
+                )
+            } else {
+                Err(first_err)
+            }
+        }
     }
 }
 
