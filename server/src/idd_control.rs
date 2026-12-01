@@ -18,6 +18,10 @@ pub struct IddDriverStatus {
     pub width: u32,
     pub height: u32,
     pub refresh_hz: u32,
+    #[serde(default)]
+    pub shared_frame_ready: bool,
+    #[serde(default)]
+    pub shared_frame_seq: i64,
     pub message: Option<String>,
 }
 
@@ -32,6 +36,10 @@ struct PipeReply {
     height: u32,
     #[serde(default)]
     refresh_hz: u32,
+    #[serde(default)]
+    shared_frame_ready: bool,
+    #[serde(default)]
+    shared_frame_seq: i64,
     error: Option<String>,
 }
 
@@ -110,6 +118,8 @@ pub fn query_status() -> IddDriverStatus {
             width: reply.width,
             height: reply.height,
             refresh_hz: reply.refresh_hz,
+            shared_frame_ready: reply.shared_frame_ready,
+            shared_frame_seq: reply.shared_frame_seq,
             message: reply.error,
         },
         Err(e) => IddDriverStatus {
@@ -118,6 +128,8 @@ pub fn query_status() -> IddDriverStatus {
             width: 0,
             height: 0,
             refresh_hz: 0,
+            shared_frame_ready: false,
+            shared_frame_seq: 0,
             message: Some(e),
         },
     }
@@ -131,6 +143,8 @@ pub fn plug_virtual_monitor(width: u32, height: u32, hz: u32) -> IddDriverStatus
             width: reply.width,
             height: reply.height,
             refresh_hz: reply.refresh_hz,
+            shared_frame_ready: reply.shared_frame_ready,
+            shared_frame_seq: reply.shared_frame_seq,
             message: if reply.ok { None } else { reply.error },
         },
         Err(e) => IddDriverStatus {
@@ -149,6 +163,8 @@ pub fn unplug_virtual_monitor() -> IddDriverStatus {
             width: reply.width,
             height: reply.height,
             refresh_hz: reply.refresh_hz,
+            shared_frame_ready: reply.shared_frame_ready,
+            shared_frame_seq: reply.shared_frame_seq,
             message: if reply.ok { None } else { reply.error },
         },
         Err(e) => IddDriverStatus {
@@ -167,6 +183,8 @@ pub fn set_virtual_mode(width: u32, height: u32, hz: u32) -> IddDriverStatus {
             width: reply.width,
             height: reply.height,
             refresh_hz: reply.refresh_hz,
+            shared_frame_ready: reply.shared_frame_ready,
+            shared_frame_seq: reply.shared_frame_seq,
             message: if reply.ok { None } else { reply.error },
         },
         Err(e) => IddDriverStatus {
