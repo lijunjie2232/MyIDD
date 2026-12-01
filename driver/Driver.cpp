@@ -39,9 +39,13 @@ static const DisplayMode kSupportedModes[] = {
     { 1600,  900,  60 },
     { 1920, 1080,  30 },
     { 1920, 1080,  60 },
+    { 1920, 1080,  90 },
     { 1920, 1080, 120 },
+    { 1920, 1080, 144 },
     { 2560, 1440,  60 },
     { 2560, 1440, 120 },
+    { 2560, 1440, 144 },
+    { 3440, 1440,  60 },
     { 3840, 2160,  30 },
     { 3840, 2160,  60 },
 };
@@ -103,16 +107,173 @@ HRESULT Direct3DDevice::Init() {
 }
 
 // ============================================================================
+// SharedFramePublisher
+// ============================================================================
+
+SharedFramePublisher::~SharedFramePublisher() {
+    Shutdown();
+}
+
+bool SharedFramePublisher::Init() {
+    if (m_header) {
+        return true;
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = FALSE;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)", SDDL_REVISION_1, &sd, nullptr)) {
+        sa.lpSecurityDescriptor = sd;
+    }
+
+    m_mapping = CreateFileMappingW(
+        INVALID_HANDLE_VALUE,
+        sd ? &sa : nullptr,
+        PAGE_READWRITE,
+        0,
+        kSharedTotalBytes,
+        kSharedFrameMappingName);
+
+    if (m_mapping) {
+        m_view = static_cast<BYTE*>(MapViewOfFile(m_mapping, FILE_MAP_ALL_ACCESS, 0, 0, kSharedTotalBytes));
+        if (m_view) {
+            m_header = reinterpret_cast<SharedFrameHeader*>(m_view);
+            std::memset(m_header, 0, sizeof(SharedFrameHeader));
+            m_header->magic = kSharedFrameMagic;
+            m_header->version = kSharedFrameVersion;
+            m_header->slot_stride = kSharedSlotBytes;
+            m_header->header_size = kSharedHeaderBytes;
+            m_header->active_slot = 0;
+            m_header->dxgi_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        }
+    }
+
+    m_frameEvent = CreateEventW(sd ? &sa : nullptr, FALSE, FALSE, kSharedFrameEventName);
+
+    if (sd) {
+        LocalFree(sd);
+    }
+
+    if (!m_header) {
+        Shutdown();
+        return false;
+    }
+    return true;
+}
+
+void SharedFramePublisher::Shutdown() {
+    if (m_view) {
+        UnmapViewOfFile(m_view);
+        m_view = nullptr;
+        m_header = nullptr;
+    }
+    if (m_mapping) {
+        CloseHandle(m_mapping);
+        m_mapping = nullptr;
+    }
+    if (m_frameEvent) {
+        CloseHandle(m_frameEvent);
+        m_frameEvent = nullptr;
+    }
+}
+
+int64_t SharedFramePublisher::GetFrameSeq() const {
+    if (!m_header) return 0;
+    return InterlockedCompareExchange64(&m_header->frame_seq, 0, 0);
+}
+
+bool SharedFramePublisher::PublishBgraFrame(
+    const BYTE* src_data,
+    UINT src_pitch,
+    UINT width,
+    UINT height,
+    DXGI_FORMAT format) {
+    if (!m_header || !m_view || !src_data || width == 0 || height == 0) {
+        return false;
+    }
+    if (width > kMaxSharedWidth || height > kMaxSharedHeight) {
+        return false;
+    }
+
+    const LONG cur_slot = InterlockedCompareExchange(&m_header->active_slot, 0, 0);
+    const LONG next_slot = (cur_slot == 0) ? 1 : 0;
+    BYTE* dst = m_view + kSharedHeaderBytes + static_cast<size_t>(next_slot) * kSharedSlotBytes;
+    const UINT row_bytes = width * 4;
+
+    if (format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+        format == DXGI_FORMAT_B8G8R8X8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
+        if (src_pitch == row_bytes) {
+            std::memcpy(dst, src_data, static_cast<size_t>(row_bytes) * height);
+        } else {
+            for (UINT y = 0; y < height; ++y) {
+                std::memcpy(
+                    dst + static_cast<size_t>(y) * row_bytes,
+                    src_data + static_cast<size_t>(y) * src_pitch,
+                    row_bytes);
+            }
+        }
+    } else if (format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+        // Swizzle RGBA -> BGRA
+        for (UINT y = 0; y < height; ++y) {
+            const BYTE* srow = src_data + static_cast<size_t>(y) * src_pitch;
+            BYTE* drow = dst + static_cast<size_t>(y) * row_bytes;
+            for (UINT x = 0; x < width; ++x) {
+                drow[x * 4 + 0] = srow[x * 4 + 2];
+                drow[x * 4 + 1] = srow[x * 4 + 1];
+                drow[x * 4 + 2] = srow[x * 4 + 0];
+                drow[x * 4 + 3] = srow[x * 4 + 3];
+            }
+        }
+    } else if (format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+        // Convert 10-bit RGB10A2 -> 8-bit BGRA
+        for (UINT y = 0; y < height; ++y) {
+            const uint32_t* srow = reinterpret_cast<const uint32_t*>(src_data + static_cast<size_t>(y) * src_pitch);
+            BYTE* drow = dst + static_cast<size_t>(y) * row_bytes;
+            for (UINT x = 0; x < width; ++x) {
+                uint32_t px = srow[x];
+                drow[x * 4 + 0] = static_cast<BYTE>((px >> 22) & 0xFF); // B
+                drow[x * 4 + 1] = static_cast<BYTE>((px >> 12) & 0xFF); // G
+                drow[x * 4 + 2] = static_cast<BYTE>((px >> 2) & 0xFF);  // R
+                drow[x * 4 + 3] = 255;
+            }
+        }
+    } else {
+        return false;
+    }
+
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+
+    m_header->width = width;
+    m_header->height = height;
+    m_header->row_pitch = row_bytes;
+    m_header->dxgi_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    InterlockedExchange64(&m_header->timestamp_qpc, qpc.QuadPart);
+    MemoryBarrier();
+    InterlockedExchange(&m_header->active_slot, next_slot);
+    InterlockedIncrement64(&m_header->frame_seq);
+
+    if (m_frameEvent) {
+        SetEvent(m_frameEvent);
+    }
+    return true;
+}
+
+// ============================================================================
 // SwapChainProcessor
 // ============================================================================
 
 SwapChainProcessor::SwapChainProcessor(
     IDDCX_SWAPCHAIN swap_chain,
     std::shared_ptr<Direct3DDevice> device,
-    HANDLE new_frame_event)
+    HANDLE new_frame_event,
+    SharedFramePublisher* frame_publisher)
     : m_swapChain(swap_chain),
       m_device(std::move(device)),
-      m_availableBufferEvent(new_frame_event) {
+      m_availableBufferEvent(new_frame_event),
+      m_framePublisher(frame_publisher) {
     m_terminateEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     m_thread = std::thread(&SwapChainProcessor::Run, this);
 }
@@ -124,6 +285,7 @@ SwapChainProcessor::~SwapChainProcessor() {
     if (m_thread.joinable()) {
         m_thread.join();
     }
+    m_stagingTex.Reset();
     if (m_terminateEvent) {
         CloseHandle(m_terminateEvent);
         m_terminateEvent = nullptr;
@@ -131,6 +293,62 @@ SwapChainProcessor::~SwapChainProcessor() {
     if (m_swapChain) {
         WdfObjectDelete(m_swapChain);
         m_swapChain = nullptr;
+    }
+}
+
+void SwapChainProcessor::PublishSurface(IDXGIResource* surface) {
+    if (!surface || !m_framePublisher || !m_framePublisher->IsReady() || !m_device || !m_device->Device || !m_device->DeviceContext) {
+        return;
+    }
+
+    ComPtr<ID3D11Texture2D> srcTex;
+    if (FAILED(surface->QueryInterface(IID_PPV_ARGS(&srcTex))) || !srcTex) {
+        return;
+    }
+
+    D3D11_TEXTURE2D_DESC desc{};
+    srcTex->GetDesc(&desc);
+    if (desc.Width == 0 || desc.Height == 0 || desc.Width > kMaxSharedWidth || desc.Height > kMaxSharedHeight) {
+        return;
+    }
+
+    if (!m_stagingTex || m_stagingWidth != desc.Width || m_stagingHeight != desc.Height || m_stagingFormat != desc.Format) {
+        m_stagingTex.Reset();
+        D3D11_TEXTURE2D_DESC stgDesc{};
+        stgDesc.Width = desc.Width;
+        stgDesc.Height = desc.Height;
+        stgDesc.MipLevels = 1;
+        stgDesc.ArraySize = 1;
+        stgDesc.Format = desc.Format;
+        stgDesc.SampleDesc.Count = 1;
+        stgDesc.SampleDesc.Quality = 0;
+        stgDesc.Usage = D3D11_USAGE_STAGING;
+        stgDesc.BindFlags = 0;
+        stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        stgDesc.MiscFlags = 0;
+        if (FAILED(m_device->Device->CreateTexture2D(&stgDesc, nullptr, &m_stagingTex))) {
+            return;
+        }
+        m_stagingWidth = desc.Width;
+        m_stagingHeight = desc.Height;
+        m_stagingFormat = desc.Format;
+    }
+
+    m_device->DeviceContext->CopyResource(m_stagingTex.Get(), srcTex.Get());
+    // Release our QueryInterface ref to the IddCx-owned surface before mapping/publishing.
+    srcTex.Reset();
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(m_device->DeviceContext->Map(m_stagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+        if (mapped.pData) {
+            m_framePublisher->PublishBgraFrame(
+                static_cast<const BYTE*>(mapped.pData),
+                mapped.RowPitch,
+                desc.Width,
+                desc.Height,
+                desc.Format);
+        }
+        m_device->DeviceContext->Unmap(m_stagingTex.Get(), 0);
     }
 }
 
@@ -163,7 +381,12 @@ void SwapChainProcessor::Run() {
             break;
         }
 
-        // Note: buffer.MetaData.pSurface is owned by IddCx; do NOT Release/Attach it.
+        // Export the DWM-composited surface directly to Global\MyIddSharedFrame.
+        // Note: buffer.MetaData.pSurface is owned by IddCx; do NOT Release/Attach it directly.
+        if (buffer.MetaData.pSurface) {
+            PublishSurface(buffer.MetaData.pSurface);
+        }
+
         // Acknowledge frame completion so DWM continues presenting smoothly.
         hr = IddCxSwapChainFinishedProcessingFrame(m_swapChain);
         if (FAILED(hr)) {
@@ -197,7 +420,10 @@ void IndirectMonitorContext::AssignSwapChain(
     }
 
     m_swapChainProcessor = std::make_unique<SwapChainProcessor>(
-        swap_chain, std::move(device), new_frame_event);
+        swap_chain,
+        std::move(device),
+        new_frame_event,
+        m_deviceCtx ? m_deviceCtx->GetFramePublisher() : nullptr);
 }
 
 void IndirectMonitorContext::UnassignSwapChain() {
@@ -214,6 +440,7 @@ IndirectDeviceContext::IndirectDeviceContext(WDFDEVICE device)
 
 IndirectDeviceContext::~IndirectDeviceContext() {
     StopControlPipe();
+    m_framePublisher.Shutdown();
 }
 
 void IndirectDeviceContext::InitAdapter() {
@@ -252,6 +479,9 @@ void IndirectDeviceContext::InitAdapter() {
 }
 
 void IndirectDeviceContext::FinishInit() {
+    // Initialize shared framebuffer so user-mode servers and OCR tools can read
+    // DWM-composited virtual display frames directly from IddCxSwapChain.
+    m_framePublisher.Init();
     // Start control pipe so myidd-server can dynamically plug/unplug based on physical monitor presence.
     // Do not blindly plug a virtual monitor on startup; myidd-server will plug it automatically
     // whenever no physical monitor is connected (or when always_on / full_idd_control is enabled).
@@ -368,14 +598,16 @@ DisplayMode IndirectDeviceContext::GetPreferredMode() {
 std::string IndirectDeviceContext::GetStatusJson() {
     std::lock_guard<std::mutex> lock(m_mutex);
     DisplayMode mode = GetPreferredMode();
-    char buf[256];
+    char buf[384];
     std::snprintf(
         buf, sizeof(buf),
-        "{\"ok\":true,\"plugged\":%s,\"width\":%u,\"height\":%u,\"refresh_hz\":%u}\n",
+        "{\"ok\":true,\"plugged\":%s,\"width\":%u,\"height\":%u,\"refresh_hz\":%u,\"shared_frame_ready\":%s,\"shared_frame_seq\":%lld}\n",
         m_monitorPlugged ? "true" : "false",
         mode.width,
         mode.height,
-        mode.refresh_hz);
+        mode.refresh_hz,
+        m_framePublisher.IsReady() ? "true" : "false",
+        static_cast<long long>(m_framePublisher.GetFrameSeq()));
     return std::string(buf);
 }
 

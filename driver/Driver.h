@@ -20,6 +20,58 @@ namespace MyIdd {
 // Named pipe used by myidd-server to control the virtual display at runtime.
 constexpr wchar_t kControlPipeName[] = L"\\\\.\\pipe\\MyIddDriverCtrl";
 
+// Cross-session shared memory and event used to export DWM-composited frames
+// directly from IddCxSwapChainReleaseAndAcquireBuffer to user-mode consumers
+// (myidd-server, OCR capture, etc.) without DXGI Desktop Duplication limits
+// or DWM display-affinity capture filtering.
+constexpr wchar_t kSharedFrameMappingName[] = L"Global\\MyIddSharedFrame";
+constexpr wchar_t kSharedFrameEventName[] = L"Global\\MyIddFrameReady";
+
+constexpr uint32_t kSharedFrameMagic = 0x4444494Du; // 'MIDD'
+constexpr uint32_t kSharedFrameVersion = 1;
+constexpr uint32_t kMaxSharedWidth = 3840;
+constexpr uint32_t kMaxSharedHeight = 2160;
+constexpr uint32_t kSharedHeaderBytes = 4096;
+constexpr uint32_t kSharedSlotBytes = kMaxSharedWidth * kMaxSharedHeight * 4;
+constexpr uint32_t kSharedTotalBytes = kSharedHeaderBytes + 2 * kSharedSlotBytes;
+
+struct SharedFrameHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t slot_stride;
+    uint32_t header_size;
+    volatile LONG active_slot;
+    uint32_t width;
+    uint32_t height;
+    uint32_t row_pitch;
+    uint32_t dxgi_format;
+    uint32_t reserved0;
+    volatile LONG64 frame_seq;
+    volatile LONG64 timestamp_qpc;
+    volatile LONG64 reader_heartbeat_ms;
+};
+
+// Manages the double-buffered Global\MyIddSharedFrame section.
+class SharedFramePublisher {
+public:
+    SharedFramePublisher() = default;
+    ~SharedFramePublisher();
+
+    bool Init();
+    void Shutdown();
+    bool IsReady() const { return m_header != nullptr; }
+    int64_t GetFrameSeq() const;
+
+    // Writes a tightly-packed BGRA32 frame into the inactive slot and atomically flips active_slot.
+    bool PublishBgraFrame(const BYTE* src_data, UINT src_pitch, UINT width, UINT height, DXGI_FORMAT format);
+
+private:
+    HANDLE m_mapping = nullptr;
+    HANDLE m_frameEvent = nullptr;
+    BYTE* m_view = nullptr;
+    SharedFrameHeader* m_header = nullptr;
+};
+
 // Hardware/adapter identifiers reported to Windows.
 constexpr UINT kMaxMonitors = 1;
 constexpr UINT kDefaultWidth = 1920;
@@ -44,21 +96,29 @@ struct Direct3DDevice {
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> DeviceContext;
 };
 
-// Processes frames from DWM so the virtual display stays responsive and active.
+// Processes frames from DWM so the virtual display stays responsive and active,
+// and exports the final composited surface to SharedFramePublisher.
 class SwapChainProcessor {
 public:
     SwapChainProcessor(IDDCX_SWAPCHAIN swap_chain,
                        std::shared_ptr<Direct3DDevice> device,
-                       HANDLE new_frame_event);
+                       HANDLE new_frame_event,
+                       SharedFramePublisher* frame_publisher);
     ~SwapChainProcessor();
 
 private:
     void Run();
+    void PublishSurface(IDXGIResource* surface);
 
     IDDCX_SWAPCHAIN m_swapChain;
     std::shared_ptr<Direct3DDevice> m_device;
     HANDLE m_availableBufferEvent;
     HANDLE m_terminateEvent;
+    SharedFramePublisher* m_framePublisher = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_stagingTex;
+    UINT m_stagingWidth = 0;
+    UINT m_stagingHeight = 0;
+    DXGI_FORMAT m_stagingFormat = DXGI_FORMAT_UNKNOWN;
     std::thread m_thread;
 };
 
@@ -81,6 +141,7 @@ public:
 
     WDFDEVICE GetWdfDevice() const { return m_wdfDevice; }
     IDDCX_ADAPTER GetAdapter() const { return m_adapter; }
+    SharedFramePublisher* GetFramePublisher() { return &m_framePublisher; }
 
 private:
     void StartControlPipe();
@@ -91,6 +152,7 @@ private:
     WDFDEVICE m_wdfDevice;
     IDDCX_ADAPTER m_adapter = nullptr;
     IDDCX_MONITOR m_monitor = nullptr;
+    SharedFramePublisher m_framePublisher;
 
     std::mutex m_mutex;
     std::mutex m_modeMutex;
