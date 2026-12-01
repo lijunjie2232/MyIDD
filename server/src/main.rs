@@ -3,6 +3,7 @@ mod config;
 mod display;
 mod dxgi_capture;
 mod encoder;
+mod idd_capture;
 mod idd_control;
 mod input;
 mod protocol;
