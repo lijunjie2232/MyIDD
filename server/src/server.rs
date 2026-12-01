@@ -3,6 +3,7 @@ use crate::config::ServerConfig;
 use crate::display::{self, MonitorInfo};
 use crate::dxgi_capture::{DxgiCaptureStatus, DxgiCapturer};
 use crate::encoder::{EncoderPreference, MfVideoEncoder, VideoCodec};
+use crate::idd_capture::{IddCaptureStatus, IddSharedCapturer};
 use crate::idd_control::{self, IddDriverStatus};
 use crate::input;
 use crate::protocol::{
@@ -106,6 +107,7 @@ pub struct SharedState {
     pub shutdown: AtomicBool,
     pub active_clients: AtomicUsize,
     pub display_generation: AtomicU64,
+    pub display_op_lock: Mutex<()>,
     pub active_encoder: RwLock<String>,
 }
 
@@ -154,6 +156,7 @@ pub fn run_server(
         shutdown: AtomicBool::new(false),
         active_clients: AtomicUsize::new(0),
         display_generation: AtomicU64::new(0),
+        display_op_lock: Mutex::new(()),
         active_encoder: RwLock::new("Idle".into()),
     });
 
@@ -258,6 +261,7 @@ fn run_display_watcher(state: Arc<SharedState>) {
     let initial_monitors = display::enumerate_monitors();
     let mut last_phys_count = display::physical_monitor_count(&initial_monitors);
     let mut last_sig = display::monitor_topology_signature(&initial_monitors);
+    let mut last_gen = state.display_generation.load(Ordering::SeqCst);
 
     while !state.shutdown.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(500));
@@ -265,10 +269,25 @@ fn run_display_watcher(state: Arc<SharedState>) {
             break;
         }
 
+        // Serialize with explicit client display actions (unplug_virtual, recover_physical, etc.)
+        let Ok(_op_guard) = state.display_op_lock.try_lock() else {
+            continue;
+        };
+
         crate::capture::attach_to_input_desktop();
         let monitors = display::enumerate_monitors();
         let phys_count = display::physical_monitor_count(&monitors);
         let sig = display::monitor_topology_signature(&monitors);
+        let cur_gen = state.display_generation.load(Ordering::SeqCst);
+
+        // If an explicit user action just changed displays, sync our baseline without reverting it.
+        if cur_gen != last_gen {
+            last_gen = cur_gen;
+            last_phys_count = phys_count;
+            last_sig = sig;
+            continue;
+        }
+
         let cfg = state.config.read().unwrap().clone();
         let has_clients = state.active_clients.load(Ordering::Relaxed) > 0;
 
@@ -304,7 +323,7 @@ fn run_display_watcher(state: Arc<SharedState>) {
             let refreshed = display::enumerate_monitors();
             last_phys_count = display::physical_monitor_count(&refreshed);
             last_sig = display::monitor_topology_signature(&refreshed);
-            state.display_generation.fetch_add(1, Ordering::SeqCst);
+            last_gen = state.display_generation.fetch_add(1, Ordering::SeqCst) + 1;
         }
     }
 }
@@ -440,6 +459,9 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
     let vid_codecs = client_codecs;
     let video_thread = std::thread::spawn(move || {
         let mut capturer = ScreenCapturer::new();
+        let mut idd_cap: Option<IddSharedCapturer> = None;
+        let mut idd_retry_after = Instant::now();
+        let mut idd_bgra_buf: Vec<u8> = Vec::new();
         let mut dxgi: Option<DxgiCapturer> = None;
         let mut dxgi_retry_after = Instant::now();
         let mut dxgi_bgra_buf: Vec<u8> = Vec::new();
@@ -575,70 +597,110 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
                     failed_codec_key = None;
                 }
 
+                let is_myidd_mon = display::is_myidd_adapter(&mon.adapter_name);
+                if is_myidd_mon {
+                    if idd_cap.is_none() && Instant::now() >= idd_retry_after {
+                        match IddSharedCapturer::open() {
+                            Ok(cap) => {
+                                println!(
+                                    "[capture] Direct MyIDD SwapChain shared framebuffer active on {}",
+                                    mon.device_name
+                                );
+                                idd_cap = Some(cap);
+                            }
+                            Err(_) => {
+                                idd_retry_after = Instant::now() + Duration::from_secs(2);
+                            }
+                        }
+                    }
+                } else {
+                    idd_cap = None;
+                }
+
                 if let Some(ref mut enc) = encoder {
                     if vid_force_kf.swap(false, Ordering::SeqCst) {
                         force_keyframe = true;
                     }
 
-                    // Ensure DXGI Desktop Duplication is initialized for zero-copy GPU capture
-                    let dxgi_ok = dxgi.as_ref().map(|d| d.matches_monitor(&mon)).unwrap_or(false);
-                    if !dxgi_ok && Instant::now() >= dxgi_retry_after {
-                        dxgi = None;
-                        match DxgiCapturer::new(&mon, enc.d3d_device()) {
-                            Ok(d) => {
-                                let zero_copy = enc
-                                    .d3d_device()
-                                    .map(|dev| d.shares_device_with(dev))
-                                    .unwrap_or(false);
-                                println!(
-                                    "[capture] DXGI Desktop Duplication active on {} ({}x{}, zero_copy_gpu={})",
-                                    mon.device_name,
-                                    d.width(),
-                                    d.height(),
-                                    zero_copy
-                                );
-                                dxgi = Some(d);
-                            }
-                            Err(_) => {
-                                dxgi_retry_after = Instant::now() + Duration::from_secs(2);
+                    let mut encoded_res: Option<Result<Option<crate::encoder::EncodedFrame>, String>> = None;
+                    let mut used_no_change = false;
+                    let mut idd_active = false;
+                    let mut capture_ts = now_millis();
+
+                    // Priority 1: Direct MyIDD Driver SwapChain Framebuffer (zero DXGI API
+                    // competition, captures WDA_EXCLUDEFROMCAPTURE / overlays / all DWM layers).
+                    if is_myidd_mon {
+                        if let Some(ref mut icap) = idd_cap {
+                            let wait_ms = (target_interval.as_millis() as u32).clamp(2, 16);
+                            match icap.acquire_frame(wait_ms, &mut idd_bgra_buf) {
+                                IddCaptureStatus::FrameReady { width, height } => {
+                                    idd_active = true;
+                                    dxgi = None; // Release any DXGI duplication slot
+                                    capture_ts = now_millis();
+                                    encoded_res = Some(enc.encode_bgra(
+                                        &idd_bgra_buf,
+                                        width,
+                                        height,
+                                        force_keyframe,
+                                    ));
+                                }
+                                IddCaptureStatus::NoChange => {
+                                    idd_active = true;
+                                    dxgi = None;
+                                    let need_refresh = force_keyframe
+                                        || last_sent_at.elapsed() >= Duration::from_millis(500);
+                                    if need_refresh && icap.has_frame() && !idd_bgra_buf.is_empty() {
+                                        capture_ts = now_millis();
+                                        encoded_res = Some(enc.encode_bgra(
+                                            &idd_bgra_buf,
+                                            icap.width(),
+                                            icap.height(),
+                                            force_keyframe,
+                                        ));
+                                    } else if icap.has_frame() {
+                                        used_no_change = true;
+                                    } else {
+                                        idd_active = false;
+                                    }
+                                }
+                                IddCaptureStatus::Unavailable => {
+                                    // Driver may not have presented its first frame yet; fall through.
+                                    idd_active = false;
+                                }
                             }
                         }
                     }
 
-                    let mut encoded_res: Option<Result<Option<crate::encoder::EncodedFrame>, String>> = None;
-                    let mut used_dxgi_no_change = false;
-                    let mut capture_ts = now_millis();
-
-                    if let Some(ref mut d) = dxgi {
-                        let wait_ms = (target_interval.as_millis() as u32).clamp(2, 16);
-                        match d.acquire_frame(wait_ms, &mon, cfg.stream.capture_cursor) {
-                            DxgiCaptureStatus::FrameReady => {
-                                capture_ts = now_millis();
-                                let same_gpu = enc
-                                    .d3d_device()
-                                    .map(|dev| d.shares_device_with(dev))
-                                    .unwrap_or(false);
-                                if same_gpu {
-                                    encoded_res = Some(enc.encode_d3d11_texture(
-                                        d.gpu_texture(),
+                    // Priority 2: DXGI 1.5 DuplicateOutput1 / DXGI 1.2 DuplicateOutput
+                    if !idd_active {
+                        let dxgi_ok = dxgi.as_ref().map(|d| d.matches_monitor(&mon)).unwrap_or(false);
+                        if !dxgi_ok && Instant::now() >= dxgi_retry_after {
+                            dxgi = None;
+                            match DxgiCapturer::new(&mon, enc.d3d_device()) {
+                                Ok(d) => {
+                                    let zero_copy = enc
+                                        .d3d_device()
+                                        .map(|dev| d.shares_device_with(dev))
+                                        .unwrap_or(false);
+                                    println!(
+                                        "[capture] DXGI Desktop Duplication active on {} ({}x{}, zero_copy_gpu={})",
+                                        mon.device_name,
                                         d.width(),
                                         d.height(),
-                                        force_keyframe,
-                                    ));
-                                } else if let Ok((w, h)) = d.read_bgra(&mut dxgi_bgra_buf) {
-                                    encoded_res = Some(enc.encode_bgra(
-                                        &dxgi_bgra_buf,
-                                        w,
-                                        h,
-                                        force_keyframe,
-                                    ));
+                                        zero_copy
+                                    );
+                                    dxgi = Some(d);
+                                }
+                                Err(_) => {
+                                    dxgi_retry_after = Instant::now() + Duration::from_secs(2);
                                 }
                             }
-                            DxgiCaptureStatus::NoChange => {
-                                // Send immediately if a keyframe is needed or keepalive elapsed
-                                let need_refresh = force_keyframe
-                                    || last_sent_at.elapsed() >= Duration::from_millis(500);
-                                if need_refresh && d.has_frame() {
+                        }
+
+                        if let Some(ref mut d) = dxgi {
+                            let wait_ms = (target_interval.as_millis() as u32).clamp(2, 16);
+                            match d.acquire_frame(wait_ms, &mon, cfg.stream.capture_cursor) {
+                                DxgiCaptureStatus::FrameReady => {
                                     capture_ts = now_millis();
                                     let same_gpu = enc
                                         .d3d_device()
@@ -659,23 +721,48 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
                                             force_keyframe,
                                         ));
                                     }
-                                } else if !d.has_frame() {
-                                    // Very first frame on a static desktop: grab immediately via GDI
-                                    // so the client sees the screen right away without waiting.
-                                } else {
-                                    used_dxgi_no_change = true;
                                 }
-                            }
-                            DxgiCaptureStatus::Lost(reason) => {
-                                eprintln!("[capture] DXGI lost ({}); falling back temporarily", reason);
-                                dxgi = None;
-                                dxgi_retry_after = Instant::now() + Duration::from_millis(500);
+                                DxgiCaptureStatus::NoChange => {
+                                    let need_refresh = force_keyframe
+                                        || last_sent_at.elapsed() >= Duration::from_millis(500);
+                                    if need_refresh && d.has_frame() {
+                                        capture_ts = now_millis();
+                                        let same_gpu = enc
+                                            .d3d_device()
+                                            .map(|dev| d.shares_device_with(dev))
+                                            .unwrap_or(false);
+                                        if same_gpu {
+                                            encoded_res = Some(enc.encode_d3d11_texture(
+                                                d.gpu_texture(),
+                                                d.width(),
+                                                d.height(),
+                                                force_keyframe,
+                                            ));
+                                        } else if let Ok((w, h)) = d.read_bgra(&mut dxgi_bgra_buf) {
+                                            encoded_res = Some(enc.encode_bgra(
+                                                &dxgi_bgra_buf,
+                                                w,
+                                                h,
+                                                force_keyframe,
+                                            ));
+                                        }
+                                    } else if !d.has_frame() {
+                                        // Very first frame on a static desktop: grab immediately via GDI
+                                    } else {
+                                        used_no_change = true;
+                                    }
+                                }
+                                DxgiCaptureStatus::Lost(reason) => {
+                                    eprintln!("[capture] DXGI lost ({}); falling back temporarily", reason);
+                                    dxgi = None;
+                                    dxgi_retry_after = Instant::now() + Duration::from_millis(500);
+                                }
                             }
                         }
                     }
 
-                    // Skip extra sleep when AcquireNextFrame already waited for changes
-                    if used_dxgi_no_change {
+                    // Skip extra sleep when direct IDD or DXGI already waited for changes
+                    if used_no_change {
                         continue;
                     }
 
@@ -731,17 +818,46 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
                         }
                     }
                 } else {
-                    // JPEG mode (explicit or fallback)
+                    // JPEG mode (explicit or fallback): prefer MyIDD direct swapchain when active
                     if last_encoder_desc != "JPEG (CPU)" {
                         *vid_state.active_encoder.write().unwrap() = "JPEG (CPU)".into();
                         last_encoder_desc = "JPEG (CPU)".into();
                     }
-                    match capturer.capture_jpeg(
-                        &mon,
-                        cfg.stream.scale,
-                        cfg.stream.quality,
-                        cfg.stream.capture_cursor,
-                    ) {
+                    let jpeg_res = if is_myidd_mon {
+                        if let Some(ref mut icap) = idd_cap {
+                            if let Some((w, h)) = icap.read_latest_frame(&mut idd_bgra_buf) {
+                                capturer.encode_bgra_to_jpeg(
+                                    &idd_bgra_buf,
+                                    w,
+                                    h,
+                                    cfg.stream.scale,
+                                    cfg.stream.quality,
+                                )
+                            } else {
+                                capturer.capture_jpeg(
+                                    &mon,
+                                    cfg.stream.scale,
+                                    cfg.stream.quality,
+                                    cfg.stream.capture_cursor,
+                                )
+                            }
+                        } else {
+                            capturer.capture_jpeg(
+                                &mon,
+                                cfg.stream.scale,
+                                cfg.stream.quality,
+                                cfg.stream.capture_cursor,
+                            )
+                        }
+                    } else {
+                        capturer.capture_jpeg(
+                            &mon,
+                            cfg.stream.scale,
+                            cfg.stream.quality,
+                            cfg.stream.capture_cursor,
+                        )
+                    };
+                    match jpeg_res {
                         Ok((w, h, jpeg)) => {
                             last_sent_at = Instant::now();
                             let ts = now_millis();
@@ -837,12 +953,14 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
             MSG_UPDATE_CONFIG => {
                 match serde_json::from_slice::<ServerConfig>(&payload) {
                     Ok(mut new_cfg) => {
+                        let _op_guard = state.display_op_lock.lock().unwrap();
                         new_cfg.sanitize();
                         let save_res = new_cfg.save(&state.config_path);
-                        let apply_res = display::apply_display_config(&new_cfg, true, true);
                         {
                             *state.config.write().unwrap() = new_cfg.clone();
                         }
+                        let apply_res = display::apply_display_config(&new_cfg, true, true);
+                        state.display_generation.fetch_add(1, Ordering::SeqCst);
                         // Refresh active monitor immediately
                         let monitors = display::enumerate_monitors();
                         *current_monitor.write().unwrap() =
@@ -885,6 +1003,13 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
 
                         match req.action.as_str() {
                             "plug_virtual" => {
+                                let _op_guard = state.display_op_lock.lock().unwrap();
+                                // If virtual_display_mode was "disabled", switch to "always_on" so watcher won't immediately unplug it
+                                if cfg.display.virtual_display_mode == "disabled" {
+                                    cfg.display.virtual_display_mode = "always_on".into();
+                                    let _ = cfg.save(&state.config_path);
+                                    *state.config.write().unwrap() = cfg.clone();
+                                }
                                 let st = idd_control::plug_virtual_monitor(w, h, hz);
                                 if !st.driver_connected || st.message.is_some() {
                                     ok_flag = false;
@@ -904,20 +1029,51 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
                                             w, h, hz
                                         ));
                                     }
+                                    state.display_generation.fetch_add(1, Ordering::SeqCst);
                                 }
                             }
                             "unplug_virtual" => {
-                                let st = idd_control::unplug_virtual_monitor();
-                                if !st.driver_connected || st.message.is_some() {
-                                    ok_flag = false;
-                                    note_msg =
-                                        st.message.or_else(|| Some("IDD unplug failed".into()));
-                                } else {
-                                    std::thread::sleep(Duration::from_millis(450));
-                                    note_msg = Some("Virtual display unplugged.".into());
+                                let _op_guard = state.display_op_lock.lock().unwrap();
+                                // Disable Full IDD Control / exclusive mode FIRST so display watcher
+                                // never re-plugs the virtual monitor or re-detaches physical displays.
+                                let mut updated = state.config.read().unwrap().clone();
+                                updated.display.full_idd_control = false;
+                                if updated.display.monitor_role == "only" {
+                                    updated.display.monitor_role = "secondary".into();
+                                }
+                                if updated.display.target_monitor.eq_ignore_ascii_case("virtual") {
+                                    updated.display.target_monitor = "auto".into();
+                                }
+                                updated.display.virtual_display_mode = "disabled".into();
+                                updated.sanitize();
+                                let _ = updated.save(&state.config_path);
+                                *state.config.write().unwrap() = updated.clone();
+                                cfg = updated;
+
+                                match display::unplug_virtual_and_recover_physical() {
+                                    Ok(phys_active) => {
+                                        // If physical monitor(s) are active, restore smart default mode
+                                        // ("auto_when_headless") which keeps IDD unplugged while physical exists.
+                                        if phys_active > 0 {
+                                            cfg.display.virtual_display_mode =
+                                                "auto_when_headless".into();
+                                            let _ = cfg.save(&state.config_path);
+                                            *state.config.write().unwrap() = cfg.clone();
+                                        }
+                                        state.display_generation.fetch_add(1, Ordering::SeqCst);
+                                        note_msg = Some(format!(
+                                            "Virtual display unplugged (active physical monitors: {}).",
+                                            phys_active
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        ok_flag = false;
+                                        note_msg = Some(e);
+                                    }
                                 }
                             }
                             "set_virtual_mode" => {
+                                let _op_guard = state.display_op_lock.lock().unwrap();
                                 let st = idd_control::set_virtual_mode(w, h, hz);
                                 if !st.driver_connected || st.message.is_some() {
                                     ok_flag = false;
@@ -925,6 +1081,7 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
                                         st.message.or_else(|| Some("IDD set_mode failed".into()));
                                 } else {
                                     let _ = display::wait_for_virtual_monitor(1800);
+                                    state.display_generation.fetch_add(1, Ordering::SeqCst);
                                     note_msg = Some(format!(
                                         "Virtual display mode updated to {}x{}@{}Hz.",
                                         w, h, hz
@@ -932,21 +1089,51 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
                                 }
                             }
                             "recover_physical" => {
+                                let _op_guard = state.display_op_lock.lock().unwrap();
+                                // Disable Full IDD Control / virtual-only mode BEFORE recovering physical
+                                // monitors so the display watcher doesn't immediately detach them again!
+                                let mut updated = state.config.read().unwrap().clone();
+                                let was_exclusive = updated.display.full_idd_control
+                                    || updated.display.monitor_role == "only";
+                                updated.display.full_idd_control = false;
+                                if updated.display.monitor_role == "only" {
+                                    updated.display.monitor_role = "secondary".into();
+                                }
+                                if updated.display.target_monitor.eq_ignore_ascii_case("virtual") {
+                                    updated.display.target_monitor = "auto".into();
+                                }
+                                updated.sanitize();
+                                let _ = updated.save(&state.config_path);
+                                *state.config.write().unwrap() = updated.clone();
+                                cfg = updated;
+
                                 let recovered = display::recover_detached_physical_monitors(true);
-                                note_msg = Some(format!(
-                                    "Physical monitor recovery ran (re-attached {} detached monitor(s)).",
-                                    recovered
-                                ));
+                                let phys_active =
+                                    display::physical_monitor_count(&display::enumerate_monitors());
+                                state.display_generation.fetch_add(1, Ordering::SeqCst);
+                                note_msg = Some(if was_exclusive {
+                                    format!(
+                                        "Disabled Full IDD / Virtual-Only mode and recovered physical monitors (re-attached {}, active physical: {}).",
+                                        recovered, phys_active
+                                    )
+                                } else {
+                                    format!(
+                                        "Physical monitor recovery ran (re-attached {}, active physical: {}).",
+                                        recovered, phys_active
+                                    )
+                                });
                             }
                             "force_keyframe" => {
                                 force_keyframe_req.store(true, Ordering::SeqCst);
                                 note_msg = Some("Requested immediate video keyframe (IDR).".into());
                             }
                             "apply_topology" => {
+                                let _op_guard = state.display_op_lock.lock().unwrap();
                                 if let Err(e) = display::apply_display_config(&cfg, true, false) {
                                     ok_flag = false;
                                     note_msg = Some(e);
                                 } else {
+                                    state.display_generation.fetch_add(1, Ordering::SeqCst);
                                     note_msg = Some("Display topology applied.".into());
                                 }
                             }
@@ -962,11 +1149,20 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
                                 }
                             }
                             "enable_full_idd" | "disable_full_idd" => {
+                                let _op_guard = state.display_op_lock.lock().unwrap();
                                 let enable = req.action == "enable_full_idd";
                                 let mut updated = state.config.read().unwrap().clone();
                                 updated.display.full_idd_control = enable;
                                 if !enable && updated.display.monitor_role == "only" {
                                     updated.display.monitor_role = "secondary".into();
+                                }
+                                if !enable
+                                    && updated
+                                        .display
+                                        .target_monitor
+                                        .eq_ignore_ascii_case("virtual")
+                                {
+                                    updated.display.target_monitor = "auto".into();
                                 }
                                 updated.sanitize();
                                 let _ = updated.save(&state.config_path);
@@ -982,6 +1178,7 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
                                         "Full Control via IDD Driver disabled.".into()
                                     });
                                 }
+                                state.display_generation.fetch_add(1, Ordering::SeqCst);
                             }
                             other => {
                                 ok_flag = false;

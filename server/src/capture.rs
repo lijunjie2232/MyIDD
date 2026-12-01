@@ -217,6 +217,58 @@ impl ScreenCapturer {
         }
     }
 
+    /// Encodes a tightly packed top-down BGRA32 buffer into JPEG with optional downscaling.
+    pub fn encode_bgra_to_jpeg(
+        &mut self,
+        bgra: &[u8],
+        src_w: u32,
+        src_h: u32,
+        scale: f32,
+        quality: u8,
+    ) -> Result<(u16, u16, Vec<u8>), String> {
+        let out_w = ((src_w as f32 * scale).round() as u32).clamp(64, src_w);
+        let out_h = ((src_h as f32 * scale).round() as u32).clamp(64, src_h);
+
+        self.rgb_buf.clear();
+        self.rgb_buf
+            .resize((out_w as usize) * (out_h as usize) * 3, 0);
+
+        if out_w == src_w && out_h == src_h {
+            let mut dst = 0;
+            for px in bgra.chunks_exact(4) {
+                self.rgb_buf[dst] = px[2]; // R
+                self.rgb_buf[dst + 1] = px[1]; // G
+                self.rgb_buf[dst + 2] = px[0]; // B
+                dst += 3;
+            }
+        } else {
+            let x_step = (src_w as f32) / (out_w as f32);
+            let y_step = (src_h as f32) / (out_h as f32);
+            let stride = (src_w as usize) * 4;
+            let mut dst = 0;
+            for oy in 0..out_h {
+                let sy = ((oy as f32 * y_step) as usize).min(src_h as usize - 1);
+                let row_off = sy * stride;
+                for ox in 0..out_w {
+                    let sx = ((ox as f32 * x_step) as usize).min(src_w as usize - 1);
+                    let src_off = row_off + sx * 4;
+                    self.rgb_buf[dst] = bgra[src_off + 2];
+                    self.rgb_buf[dst + 1] = bgra[src_off + 1];
+                    self.rgb_buf[dst + 2] = bgra[src_off];
+                    dst += 3;
+                }
+            }
+        }
+
+        self.jpeg_buf.clear();
+        let encoder = Encoder::new(&mut self.jpeg_buf, quality);
+        encoder
+            .encode(&self.rgb_buf, out_w as u16, out_h as u16, ColorType::Rgb)
+            .map_err(|e| format!("JPEG encode failed: {}", e))?;
+
+        Ok((out_w as u16, out_h as u16, self.jpeg_buf.clone()))
+    }
+
     /// Captures the target monitor and returns `(encoded_width, encoded_height, jpeg_bytes)`.
     pub fn capture_jpeg(
         &mut self,

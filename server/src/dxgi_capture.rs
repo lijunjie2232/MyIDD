@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
     IDXGIOutputDuplication, IDXGIResource, IDXGISurface1, DXGI_ERROR_ACCESS_LOST,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
@@ -106,9 +106,22 @@ impl DxgiCapturer {
                 .GetImmediateContext()
                 .map_err(|e| format!("GetImmediateContext: {}", e))?;
 
-            let duplication = output1
-                .DuplicateOutput(&device)
-                .map_err(|e| format!("DuplicateOutput({}): {}", monitor.device_name, e))?;
+            // Prefer DXGI 1.5 IDXGIOutput5::DuplicateOutput1 (Parsec approach: handles HDR /
+            // 10-bit / wide-color displays by requesting DWM-tonemapped BGRA8 directly),
+            // falling back to DXGI 1.2 IDXGIOutput1::DuplicateOutput.
+            let supported_formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
+            let duplication = if let Ok(output5) = output1.cast::<IDXGIOutput5>() {
+                match output5.DuplicateOutput1(&device, 0, &supported_formats) {
+                    Ok(dupl) => dupl,
+                    Err(_) => output1
+                        .DuplicateOutput(&device)
+                        .map_err(|e| format!("DuplicateOutput({}): {}", monitor.device_name, e))?,
+                }
+            } else {
+                output1
+                    .DuplicateOutput(&device)
+                    .map_err(|e| format!("DuplicateOutput({}): {}", monitor.device_name, e))?
+            };
 
             let dupl_desc = duplication.GetDesc();
             let width = dupl_desc.ModeDesc.Width.max(monitor.width).max(1);
