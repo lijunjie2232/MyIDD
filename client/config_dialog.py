@@ -451,11 +451,12 @@ class HostConfigDialog(QDialog):
         self._status = copy.deepcopy(status)
 
         idd = status.get("idd", {})
-        idd_text = (
-            f"IDD Driver: Connected ({'Plugged' if idd.get('plugged') else 'Unplugged'})"
-            if idd.get("driver_connected")
-            else "IDD Driver: Not installed / Not running (using active Windows displays)"
-        )
+        if idd.get("driver_connected"):
+            state_lbl = "Plugged" if idd.get("plugged") else "Unplugged"
+            sf_lbl = " | Direct SwapChain Capture" if idd.get("shared_frame_ready") else ""
+            idd_text = f"IDD Driver: Connected ({state_lbl}{sf_lbl})"
+        else:
+            idd_text = "IDD Driver: Not installed / Not running (using active Windows displays)"
         mode_text = "Windows Service" if status.get("running_as_service") else "Console Mode"
         enc_text = status.get("active_encoder") or "Auto"
         banner = (
