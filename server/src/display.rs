@@ -37,7 +37,7 @@ fn str_to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-fn is_myidd_adapter(adapter_name: &str) -> bool {
+pub fn is_myidd_adapter(adapter_name: &str) -> bool {
     adapter_name.to_ascii_lowercase().contains("myidd")
 }
 
@@ -62,6 +62,20 @@ pub fn wait_for_virtual_monitor(max_wait_ms: u64) -> Vec<MonitorInfo> {
     loop {
         let monitors = enumerate_monitors();
         if monitors.iter().any(|m| is_myidd_adapter(&m.adapter_name))
+            || start.elapsed().as_millis() as u64 >= max_wait_ms
+        {
+            return monitors;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+}
+
+/// Polls `enumerate_monitors()` until the MyIDD virtual display is gone (or timeout elapses).
+pub fn wait_for_virtual_unplug(max_wait_ms: u64) -> Vec<MonitorInfo> {
+    let start = std::time::Instant::now();
+    loop {
+        let monitors = enumerate_monitors();
+        if !monitors.iter().any(|m| is_myidd_adapter(&m.adapter_name))
             || start.elapsed().as_millis() as u64 >= max_wait_ms
         {
             return monitors;
@@ -570,9 +584,16 @@ unsafe fn find_restore_mode(device_name: &[u16]) -> Option<DEVMODEW> {
 pub fn recover_detached_physical_monitors(force_ccd_extend: bool) -> usize {
     crate::capture::attach_to_input_desktop();
 
-    let mut active_physical: Vec<MonitorInfo> = enumerate_monitors()
-        .into_iter()
+    let all_active = enumerate_monitors();
+    let mut active_physical: Vec<MonitorInfo> = all_active
+        .iter()
         .filter(|m| !m.is_virtual)
+        .cloned()
+        .collect();
+    let active_virtual: Vec<MonitorInfo> = all_active
+        .iter()
+        .filter(|m| m.is_virtual)
+        .cloned()
         .collect();
 
     let mut detached_devices: Vec<(String, Vec<u16>)> = Vec::new();
@@ -683,8 +704,26 @@ pub fn recover_detached_physical_monitors(force_ccd_extend: bool) -> usize {
             }
         }
         if staged_any {
+            // If we just promoted a recovered physical monitor to primary at (0,0),
+            // shift any active virtual monitor away from (0,0) in the same batch so
+            // ChangeDisplaySettingsExW doesn't reject overlapping primary coordinates.
+            if active_physical.is_empty() && !active_virtual.is_empty() {
+                let mut virt_x = next_x.max(1920);
+                for v in &active_virtual {
+                    let _ = stage_monitor_mode(
+                        &v.device_name,
+                        virt_x,
+                        0,
+                        v.width,
+                        v.height,
+                        v.refresh_hz,
+                        false,
+                    );
+                    virt_x += v.width as i32;
+                }
+            }
             let _ = commit_display_changes();
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(std::time::Duration::from_millis(350));
             active_physical = enumerate_monitors()
                 .into_iter()
                 .filter(|m| !m.is_virtual)
@@ -692,9 +731,10 @@ pub fn recover_detached_physical_monitors(force_ccd_extend: bool) -> usize {
         }
     }
 
-    // Use Windows CCD SetDisplayConfig (Win+P -> Extend) if requested or if any physical
-    // monitor is still inactive, ensuring Windows display topology database is fully restored.
-    if force_ccd_extend || detached_count > 0 || active_physical.is_empty() {
+    // Use Windows CCD SetDisplayConfig (Win+P -> Extend / External / Internal) if requested
+    // or if any physical monitor is still inactive, ensuring Windows display topology is restored.
+    let still_missing_phys = active_physical.is_empty() || (detached_count > 0 && active_physical.len() < detached_count);
+    if force_ccd_extend || still_missing_phys {
         unsafe {
             let mut rc = SetDisplayConfig(
                 0,
@@ -722,9 +762,42 @@ pub fn recover_detached_physical_monitors(force_ccd_extend: bool) -> usize {
                 );
             }
         }
+        std::thread::sleep(std::time::Duration::from_millis(350));
     }
 
     detached_count
+}
+
+/// Safely unplugs the MyIDD virtual display while ensuring physical monitors are
+/// recovered FIRST so Windows never drops to 0 active screens (no black screen flash).
+/// Returns the number of active physical monitors after unplug.
+pub fn unplug_virtual_and_recover_physical() -> Result<usize, String> {
+    crate::capture::attach_to_input_desktop();
+
+    // 1. Recover detached physical monitors BEFORE unplugging the virtual monitor.
+    let recovered_before = recover_detached_physical_monitors(false);
+    if recovered_before > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+
+    // 2. Unplug the virtual display via the driver control pipe.
+    let st = idd_control::unplug_virtual_monitor();
+    if !st.driver_connected || st.message.is_some() {
+        return Err(st.message.unwrap_or_else(|| "IDD unplug failed".into()));
+    }
+
+    // 3. Wait for Windows to remove the MyIDD output.
+    let monitors = wait_for_virtual_unplug(2000);
+    let phys_after = physical_monitor_count(&monitors);
+
+    // 4. If no physical monitor is active yet (e.g., it wasn't detected until virtual left),
+    //    force CCD topology recovery (Extend / External / Internal).
+    if phys_after == 0 {
+        let _ = recover_detached_physical_monitors(true);
+    }
+
+    let final_monitors = enumerate_monitors();
+    Ok(physical_monitor_count(&final_monitors))
 }
 
 /// Called when the server stops or is uninstalled:
