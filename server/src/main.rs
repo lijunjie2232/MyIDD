@@ -29,6 +29,7 @@ fn print_usage() {
     );
     println!("  --install-service    Install & start MyIddHostService (requires Administrator)");
     println!("  --uninstall-service  Stop & remove MyIddHostService (requires Administrator)");
+    println!("  --recover-displays   Immediately recover physical monitors, unplug MyIDD, and exit");
     println!();
     println!("Options:");
     println!("  --port <PORT>        Override TCP listen port (default: 19800)");
@@ -50,6 +51,7 @@ fn main() {
             "--agent" => mode = "agent",
             "--install-service" => mode = "install",
             "--uninstall-service" => mode = "uninstall",
+            "--recover-displays" => mode = "recover",
             "--port" => {
                 if i + 1 < args.len() {
                     port_override = args[i + 1].parse().ok();
@@ -82,6 +84,10 @@ fn main() {
     let result = match mode {
         "install" => service::install_service(config_path),
         "uninstall" => service::uninstall_service(),
+        "recover" => {
+            display::restore_displays_on_shutdown();
+            Ok(())
+        }
         "service" => service::run_windows_service(cfg_path),
         "agent" => service::run_agent(cfg_path),
         _ => server::run_server(cfg_path, port_override, false, None),
