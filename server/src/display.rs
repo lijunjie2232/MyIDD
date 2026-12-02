@@ -268,13 +268,21 @@ pub fn apply_display_config(
         .parse_resolution()
         .map(|(_, h)| h)
         .unwrap_or(target.height);
-    let effective_role = if cfg.display.full_idd_control {
-        "only"
+    // SAFETY: Never detach physical monitors ("only" / full_idd_control) when no remote client
+    // is connected — otherwise the host's local monitor goes black at startup or after disconnect,
+    // leaving the user unable to see or close the server.
+    let requested_only = cfg.display.full_idd_control || cfg.display.monitor_role == "only";
+    let effective_role = if requested_only {
+        if client_connected {
+            "only"
+        } else {
+            "secondary"
+        }
     } else {
         cfg.display.monitor_role.as_str()
     };
 
-    // If not in exclusive virtual-only mode, recover any previously detached physical monitors
+    // If not in active exclusive virtual-only mode, recover any previously detached physical monitors
     if effective_role != "only" && recover_detached_physical_monitors(false) > 0 {
         monitors = enumerate_monitors();
     }
