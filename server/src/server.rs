@@ -21,6 +21,12 @@ use windows_sys::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
     CTRL_SHUTDOWN_EVENT,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY,
+};
 
 static CONSOLE_STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
@@ -180,6 +186,10 @@ pub fn run_server(
     let watch_state = Arc::clone(&state);
     let watcher_handle = std::thread::spawn(move || run_display_watcher(watch_state));
 
+    // Start local emergency display-recovery hotkey listener (Ctrl+Alt+Shift+R)
+    let hotkey_state = Arc::clone(&state);
+    let hotkey_handle = std::thread::spawn(move || run_emergency_hotkey_listener(hotkey_state));
+
     let bind_addr = format!("0.0.0.0:{}", listen_port);
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|e| format!("Failed to bind TCP {}: {}", bind_addr, e))?;
@@ -191,6 +201,7 @@ pub fn run_server(
     println!("  MyIDD Host Server listening on {}", bind_addr);
     println!("  UDP LAN Discovery on port {}", discovery_port);
     println!("  Config: {}", state.config_path.display());
+    println!("  Emergency Physical Display Recovery: Ctrl+Alt+Shift+R");
     println!(
         "  Mode: {}",
         if running_as_service {
@@ -250,10 +261,65 @@ pub fn run_server(
     state.shutdown.store(true, Ordering::SeqCst);
     println!("[server] Shutting down...");
     let _ = watcher_handle.join();
+    let _ = hotkey_handle.join();
     display::restore_displays_on_shutdown();
     CLEANUP_DONE.store(true, Ordering::SeqCst);
     println!("[server] Shutdown complete.");
     Ok(())
+}
+
+fn run_emergency_hotkey_listener(state: Arc<SharedState>) {
+    const HOTKEY_ID: i32 = 1;
+    crate::capture::attach_to_input_desktop();
+
+    unsafe {
+        let registered = RegisterHotKey(
+            std::ptr::null_mut(),
+            HOTKEY_ID,
+            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+            b'R' as u32,
+        ) != 0;
+        if !registered {
+            return;
+        }
+
+        let mut msg: MSG = std::mem::zeroed();
+        while !state.shutdown.load(Ordering::Relaxed) {
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_HOTKEY && msg.wParam as i32 == HOTKEY_ID {
+                    println!("[hotkey] Emergency display recovery triggered (Ctrl+Alt+Shift+R)!");
+                    let _op_guard = state.display_op_lock.lock().unwrap();
+                    let mut updated = state.config.read().unwrap().clone();
+                    updated.display.full_idd_control = false;
+                    if updated.display.monitor_role == "only" {
+                        updated.display.monitor_role = "secondary".into();
+                    }
+                    if updated.display.target_monitor.eq_ignore_ascii_case("virtual") {
+                        updated.display.target_monitor = "auto".into();
+                    }
+                    updated.display.virtual_display_mode = "auto_when_headless".into();
+                    updated.sanitize();
+                    let _ = updated.save(&state.config_path);
+                    *state.config.write().unwrap() = updated;
+
+                    match display::unplug_virtual_and_recover_physical() {
+                        Ok(phys) => println!(
+                            "[hotkey] Emergency recovery complete (active physical monitors: {}).",
+                            phys
+                        ),
+                        Err(e) => {
+                            eprintln!("[hotkey] Unplug note: {}; forcing physical recovery...", e);
+                            let _ = display::recover_detached_physical_monitors(true);
+                        }
+                    }
+                    state.display_generation.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+
+        UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+    }
 }
 
 fn run_display_watcher(state: Arc<SharedState>) {
@@ -417,8 +483,12 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
         return;
     }
 
-    // Apply on_connect virtual display policy if configured
-    let _ = display::apply_display_config(&cfg_now, true, true);
+    // Apply display policy now that a client is authenticated & connected
+    {
+        let _op_guard = state.display_op_lock.lock().unwrap();
+        let _ = display::apply_display_config(&cfg_now, true, true);
+        state.display_generation.fetch_add(1, Ordering::SeqCst);
+    }
 
     let welcome = WelcomeMsg {
         ok: true,
@@ -1222,10 +1292,17 @@ fn handle_client(stream: TcpStream, peer: String, state: Arc<SharedState>) {
         .fetch_sub(1, Ordering::SeqCst)
         .saturating_sub(1);
 
-    // If virtual_display_mode == "on_connect", unplug when last client disconnects
+    // When the last client disconnects, restore any detached physical monitors (for
+    // full_idd_control / monitor_role == "only") and unplug IDD if virtual_display_mode == "on_connect".
     let cfg_end = state.config.read().unwrap().clone();
-    if cfg_end.display.virtual_display_mode == "on_connect" && remaining == 0 {
+    if remaining == 0
+        && (cfg_end.display.full_idd_control
+            || cfg_end.display.monitor_role == "only"
+            || cfg_end.display.virtual_display_mode == "on_connect")
+    {
+        let _op_guard = state.display_op_lock.lock().unwrap();
         let _ = display::apply_display_config(&cfg_end, false, true);
+        state.display_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     println!("[client {}] Disconnected.", peer);
